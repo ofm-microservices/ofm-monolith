@@ -1,0 +1,1 @@
+-- String CDC identifiers cannot be safely narrowed back to UUID without data loss.

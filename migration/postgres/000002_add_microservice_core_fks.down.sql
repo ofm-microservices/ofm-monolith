@@ -1,0 +1,38 @@
+DROP INDEX IF EXISTS auth_refresh_tokens_refresh_token_key;
+DROP INDEX IF EXISTS services_slug_key;
+DROP INDEX IF EXISTS users_username_key;
+DROP INDEX IF EXISTS users_email_key;
+
+ALTER TABLE IF EXISTS order_disputes DROP CONSTRAINT IF EXISTS order_disputes_buyer_id_fkey;
+ALTER TABLE IF EXISTS order_disputes DROP CONSTRAINT IF EXISTS order_disputes_order_id_fkey;
+ALTER TABLE IF EXISTS order_delivery_files DROP CONSTRAINT IF EXISTS order_delivery_files_order_id_fkey;
+ALTER TABLE IF EXISTS order_deliveries DROP CONSTRAINT IF EXISTS order_deliveries_seller_id_fkey;
+ALTER TABLE IF EXISTS order_deliveries DROP CONSTRAINT IF EXISTS order_deliveries_order_id_fkey;
+ALTER TABLE IF EXISTS order_buyer_messages DROP CONSTRAINT IF EXISTS order_buyer_messages_order_id_fkey;
+ALTER TABLE IF EXISTS order_requirement_answers DROP CONSTRAINT IF EXISTS order_requirement_answers_question_id_fkey;
+ALTER TABLE IF EXISTS order_requirement_answers DROP CONSTRAINT IF EXISTS order_requirement_answers_order_id_fkey;
+ALTER TABLE IF EXISTS reviews DROP CONSTRAINT IF EXISTS reviews_seller_user_id_fkey;
+ALTER TABLE IF EXISTS reviews DROP CONSTRAINT IF EXISTS reviews_buyer_id_fkey;
+ALTER TABLE IF EXISTS reviews DROP CONSTRAINT IF EXISTS reviews_gig_id_fkey;
+ALTER TABLE IF EXISTS reviews DROP CONSTRAINT IF EXISTS reviews_order_id_fkey;
+ALTER TABLE IF EXISTS orders DROP CONSTRAINT IF EXISTS orders_package_id_fkey;
+ALTER TABLE IF EXISTS orders DROP CONSTRAINT IF EXISTS orders_gig_id_fkey;
+ALTER TABLE IF EXISTS orders DROP CONSTRAINT IF EXISTS orders_seller_user_id_fkey;
+ALTER TABLE IF EXISTS orders DROP CONSTRAINT IF EXISTS orders_buyer_id_fkey;
+ALTER TABLE IF EXISTS services_files DROP CONSTRAINT IF EXISTS services_files_gig_id_fkey;
+ALTER TABLE IF EXISTS service_questions DROP CONSTRAINT IF EXISTS service_questions_gig_id_fkey;
+ALTER TABLE IF EXISTS packages DROP CONSTRAINT IF EXISTS packages_gig_id_fkey;
+ALTER TABLE IF EXISTS services DROP CONSTRAINT IF EXISTS services_category_id_fkey;
+ALTER TABLE IF EXISTS services DROP CONSTRAINT IF EXISTS services_seller_user_id_fkey;
+ALTER TABLE IF EXISTS auth_refresh_tokens DROP CONSTRAINT IF EXISTS auth_refresh_tokens_user_id_fkey;
+ALTER TABLE IF EXISTS signup_sessions DROP CONSTRAINT IF EXISTS signup_sessions_user_id_fkey;
+
+ALTER TABLE IF EXISTS reviews DROP CONSTRAINT IF EXISTS reviews_pkey;
+ALTER TABLE IF EXISTS orders DROP CONSTRAINT IF EXISTS orders_pkey;
+ALTER TABLE IF EXISTS services_files DROP CONSTRAINT IF EXISTS services_files_pkey;
+ALTER TABLE IF EXISTS service_questions DROP CONSTRAINT IF EXISTS service_questions_pkey;
+ALTER TABLE IF EXISTS packages DROP CONSTRAINT IF EXISTS packages_pkey;
+ALTER TABLE IF EXISTS services DROP CONSTRAINT IF EXISTS services_pkey;
+ALTER TABLE IF EXISTS users DROP CONSTRAINT IF EXISTS users_pkey;
+ALTER TABLE IF EXISTS signup_sessions DROP CONSTRAINT IF EXISTS signup_sessions_pkey;
+ALTER TABLE IF EXISTS auth_refresh_tokens DROP CONSTRAINT IF EXISTS auth_refresh_tokens_pkey;

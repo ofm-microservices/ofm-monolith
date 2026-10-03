@@ -1,0 +1,2 @@
+-- Base tables are compatibility state and may predate this migration.
+-- Later migrations own their teardown; the bootstrap migration is intentionally non-destructive.

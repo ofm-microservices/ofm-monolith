@@ -1,0 +1,2 @@
+-- The column may contain UUID strings after this migration; rollback is
+-- intentionally operator-controlled and must validate/consolidate data first.

@@ -1,0 +1,2 @@
+-- Compatibility additions are intentionally retained on rollback. Removing
+-- them could destroy projected data in a legacy deployment.

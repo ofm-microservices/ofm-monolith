@@ -1,0 +1,22 @@
+# Local secrets and environment
+.env
+.env.*
+!.env.example
+keys/*.pem
+
+# Build and runtime artifacts
+.cache/
+bin/
+build/
+dist/
+ofm_backend
+*.log
+
+# Local or obsolete development files
+old_dockerfile
+
+# IDE and operating-system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
