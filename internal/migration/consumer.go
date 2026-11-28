@@ -87,41 +87,23 @@ func (c *Consumer) Subscribe(ctx context.Context) error {
 			continue
 		}
 		configuredTopics++
-		go func(topic string) {
-			for {
-				partitions, err := kafka.LookupPartitions(ctx, "tcp", brokers[0], topic)
-				if err == nil && len(partitions) > 0 {
-					// A kafka-go reader is one member of a consumer group. One
-					// reader does not consume every partition, so create enough
-					// members for this topic's complete partition set.
-					group := c.group + "-" + strings.ReplaceAll(topic, ".", "-")
-					for range partitions {
-						reader := kafka.NewReader(kafka.ReaderConfig{Brokers: brokers, Topic: topic, GroupID: group, StartOffset: kafka.FirstOffset, MinBytes: 1, MaxBytes: 10 << 20, MaxWait: 50 * time.Millisecond})
-						c.readersMu.Lock()
-						c.readers = append(c.readers, reader)
-						c.readersMu.Unlock()
-						go c.consume(ctx, reader)
-					}
-					return
-				}
-				if c.obs != nil {
-					if err != nil {
-						c.obs.Logger.Error("migration Kafka topic discovery failed; retrying", logging.String("topic", topic), logging.Err(err))
-					} else {
-						c.obs.Logger.Error("migration Kafka topic has no partitions; retrying", logging.String("topic", topic))
-					}
-				}
-				timer := time.NewTimer(2 * time.Second)
-				select {
-				case <-ctx.Done():
-					if !timer.Stop() {
-						<-timer.C
-					}
-					return
-				case <-timer.C:
-				}
-			}
-		}(topic)
+		// kafka-go's consumer-group reader automatically receives assignments
+		// for all partitions of a topic. Creating one reader per partition makes
+		// every replica join the same group hundreds of times, which causes
+		// coordinator churn and prevents stable offset commits.
+		group := c.group + "-" + strings.ReplaceAll(topic, ".", "-")
+		reader := kafka.NewReader(kafka.ReaderConfig{
+			Brokers:  brokers,
+			Topic:    topic,
+			GroupID:  group,
+			MinBytes: 1,
+			MaxBytes: 10 << 20,
+			MaxWait:  50 * time.Millisecond,
+		})
+		c.readersMu.Lock()
+		c.readers = append(c.readers, reader)
+		c.readersMu.Unlock()
+		go c.consume(ctx, reader)
 	}
 	go c.retryPending(ctx)
 	if configuredTopics == 0 {
