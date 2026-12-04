@@ -263,7 +263,53 @@ func (r *NumericIDResolver) ResolveBatchTyped(ctx context.Context, refs []Identi
 			}
 		}
 	}
+	if err := r.resolveFallbackQuestionMappings(ctx, refs, result); err != nil {
+		return nil, err
+	}
 	return result, nil
+}
+
+// resolveFallbackQuestionMappings preserves the numeric question identities
+// already used by legacy gig rows when fallback order creation snapshots those
+// questions before their canonical CDC projection arrives.
+func (r *NumericIDResolver) resolveFallbackQuestionMappings(ctx context.Context, refs []IdentityRef, result map[string]int64) error {
+	values := make([]string, 0, len(refs))
+	seen := make(map[string]struct{}, len(refs))
+	for _, ref := range refs {
+		if ref.EntityType != "question" {
+			continue
+		}
+		value := strings.ToLower(ref.Value)
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		values = append(values, value)
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	placeholders := make([]string, len(values))
+	args := make([]any, len(values))
+	for i, value := range values {
+		placeholders[i] = fmt.Sprintf("$%d::uuid", i+1)
+		args[i] = value
+	}
+	var rows []NumericIDMapping
+	query := `SELECT m.entity_type, m.uuid_id::text AS uuid_id, m.legacy_id FROM migration_id_mapping m JOIN service_questions q ON q.question_id=m.legacy_id WHERE m.entity_type='gig' AND m.uuid_id IN (` + strings.Join(placeholders, ",") + `)`
+	var selector interface {
+		SelectContext(context.Context, interface{}, string, ...interface{}) error
+	} = r.db
+	if state, ok := TransactionFromContext(ctx); ok {
+		selector = state.Tx
+	}
+	if err := selector.SelectContext(ctx, &rows, query, args...); err != nil {
+		return fmt.Errorf("resolve fallback gig question identities: %w", err)
+	}
+	for _, row := range rows {
+		result[identityRefKey(IdentityRef{EntityType: "question", Value: strings.ToLower(row.UUIDID)})] = row.LegacyID
+	}
+	return nil
 }
 
 func (r *NumericIDResolver) ResolveBatchRows(ctx context.Context, values []string) ([]NumericIDMapping, error) {
@@ -291,7 +337,13 @@ func identityRefKey(ref IdentityRef) string {
 // External returns the UUIDv7 mapped to a numeric ID for an API response.
 func (r *NumericIDResolver) External(ctx context.Context, entityType string, id int64) (string, error) {
 	var value string
-	if err := r.db.GetContext(ctx, &value, `SELECT uuid_id::text FROM migration_id_mapping WHERE entity_type=$1 AND legacy_id=$2`, entityType, id); err != nil {
+	var getter interface {
+		GetContext(context.Context, interface{}, string, ...interface{}) error
+	} = r.db
+	if state, ok := TransactionFromContext(ctx); ok {
+		getter = state.Tx
+	}
+	if err := getter.GetContext(ctx, &value, `SELECT uuid_id::text FROM migration_id_mapping WHERE entity_type=$1 AND legacy_id=$2`, entityType, id); err != nil {
 		return "", fmt.Errorf("reverse-resolve %s ID: %w", entityType, err)
 	}
 	return value, nil

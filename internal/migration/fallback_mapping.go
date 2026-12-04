@@ -161,6 +161,10 @@ func (c *Consumer) bindFallbackMapping(ctx context.Context, tx *sqlx.Tx, event e
 		// UPDATE of that column. Replace the provisional UUID row inside this
 		// transaction so the reserved fallback ID remains authoritative.
 		if currentUUID != identityID {
+			var provisionalID sql.NullInt64
+			if err = tx.GetContext(ctx, &provisionalID, `SELECT legacy_id FROM migration_id_mapping WHERE entity_type=$1 AND uuid_id=$2::uuid FOR UPDATE`, entity, identityID); err != nil && err != sql.ErrNoRows {
+				return fmt.Errorf("read provisional fallback identity: %w", err)
+			}
 			if _, err = tx.ExecContext(ctx, `DELETE FROM migration_id_mapping WHERE entity_type=$1 AND uuid_id=$2::uuid`, entity, identityID); err != nil {
 				return fmt.Errorf("remove provisional fallback ID: %w", err)
 			}
@@ -170,6 +174,12 @@ func (c *Consumer) bindFallbackMapping(ctx context.Context, tx *sqlx.Tx, event e
 			// mapping was committed by the other projector just before us.
 			if _, err = tx.ExecContext(ctx, `INSERT INTO migration_id_mapping (entity_type,uuid_id,legacy_id) OVERRIDING SYSTEM VALUE VALUES ($1,$2::uuid,$3) ON CONFLICT DO NOTHING`, entity, identityID, legacyID); err != nil {
 				return fmt.Errorf("bind reserved fallback ID: %w", err)
+			}
+			if entity == "review" && provisionalID.Valid {
+				repo := persistence.NewReviewRepositoryWithExecutor(tx)
+				if err = repo.RekeyProjectionID(ctx, tx, provisionalID.Int64, legacyID); err != nil {
+					return err
+				}
 			}
 		}
 	} else {
