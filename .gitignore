@@ -9,7 +9,7 @@ keys/*.pem
 bin/
 build/
 dist/
-ofm_backend
+/ofm_backend
 *.log
 
 # Local or obsolete development files

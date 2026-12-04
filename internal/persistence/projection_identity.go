@@ -2,6 +2,7 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strconv"
 	"strings"
@@ -65,6 +66,16 @@ func (r *ProjectionIdentityResolver) EnsureCanonicalIdentity(ctx context.Context
 func (r *ProjectionIdentityResolver) ResolveOrCreate(ctx context.Context, entityType, uuidID string) (int64, error) {
 	if entityType == "" || uuidID == "" {
 		return 0, fmt.Errorf("projection identity requires entity type and UUID")
+	}
+	if entityType == "question" {
+		var id int64
+		err := r.tx.GetContext(ctx, &id, `SELECT m.legacy_id FROM migration_id_mapping m JOIN service_questions q ON q.question_id=m.legacy_id WHERE m.entity_type='gig' AND m.uuid_id=$1::uuid LIMIT 1`, uuidID)
+		if err == nil {
+			return id, nil
+		}
+		if err != sql.ErrNoRows {
+			return 0, fmt.Errorf("read fallback question identity: %w", err)
+		}
 	}
 	if _, err := r.tx.ExecContext(ctx, `
 		INSERT INTO migration_id_mapping (entity_type, uuid_id)

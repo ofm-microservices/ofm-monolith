@@ -2,6 +2,7 @@ package persistence
 
 import (
 	"context"
+	"fmt"
 	"time"
 )
 
@@ -94,6 +95,35 @@ func upsertReview(ctx context.Context, exec SQLExecutor, rec ReviewRecord) error
 // UpsertWithExecutor projects a review inside the consumer transaction.
 func (r *ReviewRepository) UpsertWithExecutor(ctx context.Context, exec SQLExecutor, rec ReviewRecord) error {
 	return upsertReview(ctx, exec, rec)
+}
+
+// RekeyProjectionID moves a review row when fallback recovery replaces its
+// provisional migration identity with the reserved legacy ID. If the fallback
+// path already wrote the reserved row, the provisional duplicate is removed.
+func (r *ReviewRepository) RekeyProjectionID(ctx context.Context, exec SQLExecutor, provisionalID, reservedID int64) error {
+	if exec == nil {
+		return fmt.Errorf("review projection executor is nil")
+	}
+	if provisionalID <= 0 || reservedID <= 0 {
+		return fmt.Errorf("review projection IDs must be positive")
+	}
+	if provisionalID == reservedID {
+		return nil
+	}
+	_, err := exec.ExecContext(ctx, `WITH moved AS (
+		UPDATE reviews
+		SET review_id = $1
+		WHERE review_id = $2
+		  AND NOT EXISTS (SELECT 1 FROM reviews WHERE review_id = $1)
+		RETURNING review_id
+	)
+	DELETE FROM reviews
+	WHERE review_id = $2
+	  AND EXISTS (SELECT 1 FROM reviews WHERE review_id = $1)`, reservedID, provisionalID)
+	if err != nil {
+		return fmt.Errorf("rekey fallback review projection: %w", err)
+	}
+	return nil
 }
 
 // DeleteWithExecutor removes a deactivated review projection.
