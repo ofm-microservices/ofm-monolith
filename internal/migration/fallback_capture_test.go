@@ -104,6 +104,22 @@ func TestFallbackIdentityTypesCoverCompositeFlows(t *testing.T) {
 	}
 }
 
+func TestFallbackEnvelopeUsesResolvedRecoveryPrincipal(t *testing.T) {
+	app := fiber.New()
+	app.Post("/api/v2/gigs/drafts", func(ctx *fiber.Ctx) error {
+		ctx.Request().Header.Set("X-Recovery-Principal-ID", "96785126")
+		ctx.Locals(fallbackRecoveryPrincipalLocalKey, "01900000-0000-7000-8000-000000000026")
+		envelope := fallbackEnvelope(ctx, "command", "correlation", "idempotency", "gig", []byte(`{}`))
+		if envelope.RecoveryPrincipalID != "01900000-0000-7000-8000-000000000026" {
+			t.Fatalf("recovery principal = %q, want mapped UUID", envelope.RecoveryPrincipalID)
+		}
+		return ctx.SendStatus(fiber.StatusNoContent)
+	})
+	if _, err := app.Test(httptest.NewRequest("POST", "/api/v2/gigs/drafts", nil)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestEnrichFallbackIdentityPayload(t *testing.T) {
 	metadata := &events.FallbackMetadata{ReservedUUIDs: map[string]string{
 		"user":   "01900000-0000-7000-8000-000000000001",

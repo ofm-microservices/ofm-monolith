@@ -40,7 +40,15 @@ func (r *ChatRepository) Participants(ctx context.Context, orderID string) (stri
 		BuyerID  string `db:"buyer_id"`
 		SellerID string `db:"seller_id"`
 	}
-	if err := queryer.GetContext(ctx, &participants, `SELECT buyer_id,seller_id FROM chats_by_order WHERE order_id=$1`, orderID); err != nil {
+	// Message CDC can race the chat aggregate projection because they originate
+	// from separate committed rows. The order projection already owns the same
+	// participant pair, so use it to materialize the chat context when the chat
+	// row has not reached the monolith yet.
+	if err := queryer.GetContext(ctx, &participants, `
+		SELECT buyer_id,seller_id FROM chats_by_order WHERE order_id=$1
+		UNION ALL
+		SELECT buyer_id,seller_user_id AS seller_id FROM orders WHERE order_id=$1
+		LIMIT 1`, orderID); err != nil {
 		return "", "", err
 	}
 	return participants.BuyerID, participants.SellerID, nil

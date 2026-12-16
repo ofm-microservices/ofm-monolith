@@ -16,6 +16,7 @@ import (
 	"github.com/jmoiron/sqlx"
 	"github.com/ofm-microservices/ofm-common/pkg/logging"
 	"github.com/ofm-microservices/ofm-common/pkg/migration/events"
+	kafkaprop "github.com/ofm-microservices/ofm-common/pkg/observability/kafka"
 	requestmetadata "github.com/ofm-microservices/ofm-common/pkg/observability/metadata"
 	sharedtracing "github.com/ofm-microservices/ofm-common/pkg/observability/tracing"
 	"github.com/ofm-microservices/ofm-common/pkg/resilience"
@@ -87,41 +88,23 @@ func (c *Consumer) Subscribe(ctx context.Context) error {
 			continue
 		}
 		configuredTopics++
-		go func(topic string) {
-			for {
-				partitions, err := kafka.LookupPartitions(ctx, "tcp", brokers[0], topic)
-				if err == nil && len(partitions) > 0 {
-					// A kafka-go reader is one member of a consumer group. One
-					// reader does not consume every partition, so create enough
-					// members for this topic's complete partition set.
-					group := c.group + "-" + strings.ReplaceAll(topic, ".", "-")
-					for range partitions {
-						reader := kafka.NewReader(kafka.ReaderConfig{Brokers: brokers, Topic: topic, GroupID: group, StartOffset: kafka.FirstOffset, MinBytes: 1, MaxBytes: 10 << 20, MaxWait: 50 * time.Millisecond})
-						c.readersMu.Lock()
-						c.readers = append(c.readers, reader)
-						c.readersMu.Unlock()
-						go c.consume(ctx, reader)
-					}
-					return
-				}
-				if c.obs != nil {
-					if err != nil {
-						c.obs.Logger.Error("migration Kafka topic discovery failed; retrying", logging.String("topic", topic), logging.Err(err))
-					} else {
-						c.obs.Logger.Error("migration Kafka topic has no partitions; retrying", logging.String("topic", topic))
-					}
-				}
-				timer := time.NewTimer(2 * time.Second)
-				select {
-				case <-ctx.Done():
-					if !timer.Stop() {
-						<-timer.C
-					}
-					return
-				case <-timer.C:
-				}
-			}
-		}(topic)
+		// kafka-go's consumer-group reader automatically receives assignments
+		// for all partitions of a topic. Creating one reader per partition makes
+		// every replica join the same group hundreds of times, which causes
+		// coordinator churn and prevents stable offset commits.
+		group := c.group + "-" + strings.ReplaceAll(topic, ".", "-")
+		reader := kafka.NewReader(kafkaprop.ConsumerReaderConfig(kafka.ReaderConfig{
+			Brokers:  brokers,
+			Topic:    topic,
+			GroupID:  group,
+			MinBytes: 1,
+			MaxBytes: 10 << 20,
+			MaxWait:  50 * time.Millisecond,
+		}))
+		c.readersMu.Lock()
+		c.readers = append(c.readers, reader)
+		c.readersMu.Unlock()
+		go c.consume(ctx, reader)
 	}
 	go c.retryPending(ctx)
 	if configuredTopics == 0 {
@@ -462,17 +445,17 @@ func (c *Consumer) process(ctx context.Context, raw []byte) error {
 		}
 		return tx.Commit()
 	}
+	// Keep the canonical UUID event intact for dependency retries. Resolve the
+	// aggregate and every UUID reference in one sorted pass before any projector
+	// writes recovery context. Resolving the aggregate separately first can
+	// invert advisory-lock order against another event resolving related IDs.
+	canonicalEvent := event
 	if c.identityMapping {
-		identityID := eventIdentityID(event)
-		if _, err := uuid.Parse(identityID); err == nil {
-			resolver, resolverErr := persistence.NewProjectionIdentityResolver(tx)
-			if resolverErr != nil {
-				return resolverErr
-			}
-			if _, resolverErr = resolver.EnsureCanonicalIdentity(ctx, entityType(event.AggregateType, ""), identityID); resolverErr != nil {
-				return fmt.Errorf("record canonical projection identity: %w", resolverErr)
-			}
+		normalized, normalizeErr := normalizeProjectionIDs(ctx, tx, event)
+		if normalizeErr != nil {
+			return fmt.Errorf("normalize projection IDs: %w", normalizeErr)
 		}
+		event = normalized
 	}
 	if event.AggregateVersion > 0 {
 		var latest int64
@@ -494,16 +477,13 @@ func (c *Consumer) process(ctx context.Context, raw []byte) error {
 			return fmt.Errorf("aggregate version out of order: got %d after %d", event.AggregateVersion, latest)
 		}
 	}
-	// Keep the canonical UUID event intact for dependency retries. Numeric
-	// normalization is projection-specific and must not destroy identifiers
-	// needed when a dependent entity arrives later.
-	canonicalEvent := event
-	if c.identityMapping {
-		normalized, normalizeErr := normalizeProjectionIDs(ctx, tx, event)
-		if normalizeErr != nil {
-			return fmt.Errorf("normalize projection IDs: %w", normalizeErr)
+	// Recovery chat writes need order participants and gig/package context in
+	// every projection mode. Mapping-only mode has a dedicated branch above;
+	// full projection mode must persist the same recovery context as well.
+	if event.EventType == "order-service.orders.changed" {
+		if err := projectRecoveryOrderContext(ctx, tx, event); err != nil {
+			return fmt.Errorf("project recovery order context: %w", err)
 		}
-		event = normalized
 	}
 	projector := c.projector
 	if projector == nil {
@@ -564,37 +544,55 @@ func projectRecoveryOrderContext(ctx context.Context, tx *sqlx.Tx, event events.
 	if payload.SellerID == "" || payload.BuyerID == "" || payload.OrderID == "" {
 		return nil
 	}
-	resolver, err := persistence.NewProjectionIdentityResolver(tx)
+	identityPayload, err := json.Marshal(struct {
+		OrderID   string `json:"order_id"`
+		BuyerID   string `json:"buyer_id"`
+		SellerID  string `json:"seller_id"`
+		GigID     string `json:"gig_id"`
+		PackageID string `json:"package_id"`
+	}{payload.OrderID, payload.BuyerID, payload.SellerID, payload.GigID, payload.PackageID})
 	if err != nil {
-		return err
+		return fmt.Errorf("encode recovery order identities: %w", err)
 	}
-	orderID, err := resolver.EnsureCanonicalIdentity(ctx, "order", payload.OrderID)
+	normalized, err := normalizeProjectionIDs(ctx, tx, events.Envelope{
+		AggregateType: "orders",
+		AggregateID:   payload.OrderID,
+		Payload:       identityPayload,
+	})
 	if err != nil {
-		return err
+		return fmt.Errorf("resolve recovery order identities: %w", err)
 	}
-	buyerID, err := resolver.EnsureCanonicalIdentity(ctx, "user", payload.BuyerID)
-	if err != nil {
-		return err
+	if err := json.Unmarshal(normalized.Payload, &payload); err != nil {
+		return fmt.Errorf("decode normalized recovery order identities: %w", err)
 	}
-	sellerID, err := resolver.EnsureCanonicalIdentity(ctx, "user", payload.SellerID)
+	orderID, err := strconv.ParseInt(payload.OrderID, 10, 64)
 	if err != nil {
-		return err
+		return fmt.Errorf("parse normalized recovery order ID: %w", err)
+	}
+	buyerID, err := strconv.ParseInt(payload.BuyerID, 10, 64)
+	if err != nil {
+		return fmt.Errorf("parse normalized recovery buyer ID: %w", err)
+	}
+	sellerID, err := strconv.ParseInt(payload.SellerID, 10, 64)
+	if err != nil {
+		return fmt.Errorf("parse normalized recovery seller ID: %w", err)
 	}
 	if payload.Status == "" {
 		payload.Status = "open"
 	}
+	payload.Status = (OrderStatusMapper{}).ToMonolith(payload.Status)
 	var gigID, packageID *int64
 	if payload.GigID != "" {
-		value, resolveErr := resolver.EnsureCanonicalIdentity(ctx, "gig", payload.GigID)
-		if resolveErr != nil {
-			return resolveErr
+		value, parseErr := strconv.ParseInt(payload.GigID, 10, 64)
+		if parseErr != nil {
+			return fmt.Errorf("parse normalized recovery gig ID: %w", parseErr)
 		}
 		gigID = &value
 	}
 	if payload.PackageID != "" {
-		value, resolveErr := resolver.EnsureCanonicalIdentity(ctx, "package", payload.PackageID)
-		if resolveErr != nil {
-			return resolveErr
+		value, parseErr := strconv.ParseInt(payload.PackageID, 10, 64)
+		if parseErr != nil {
+			return fmt.Errorf("parse normalized recovery package ID: %w", parseErr)
 		}
 		packageID = &value
 	}
@@ -1410,6 +1408,7 @@ func projectOrder(tx *sqlx.Tx, event events.Envelope) error {
 	if payload.SellerUserID == "" {
 		payload.SellerUserID = payload.SellerID
 	}
+	payload.Status = (OrderStatusMapper{}).ToMonolith(payload.Status)
 	repo := persistence.NewOrderRepository(tx)
 	createdAt := event.OccurredAt
 	updatedAt := event.OccurredAt
@@ -1470,7 +1469,7 @@ func projectOrder(tx *sqlx.Tx, event events.Envelope) error {
 		// revision while allowing the Kafka consumer to advance.
 		return projectUnmapped(tx, event)
 	}
-	err := persistence.NewOrderRepository(tx).Upsert(context.Background(), persistence.OrderRecord{OrderID: payload.OrderID, SagaID: payload.SagaID, BuyerID: payload.BuyerID, SellerUserID: payload.SellerUserID, SellerUsername: payload.SellerUsername, GigID: payload.GigID, PackageID: payload.PackageID, Status: payload.Status, IdempotencyKey: payload.IdempotencyKey, PaymentIntentID: payload.PaymentIntentID, PaymentReleaseID: payload.PaymentReleaseID, FailureReason: payload.FailureReason, DeliveredAt: payload.DeliveredAt, CompletedAt: payload.CompletedAt, DisputedAt: payload.DisputedAt, BuyerResponseDeadline: payload.BuyerResponseDeadline, RevisionCountUsed: payload.RevisionCountUsed})
+	err := persistence.NewOrderRepository(tx).Upsert(context.Background(), persistence.OrderRecord{OrderID: payload.OrderID, SagaID: payload.SagaID, BuyerID: payload.BuyerID, SellerUserID: payload.SellerUserID, SellerUsername: payload.SellerUsername, GigID: payload.GigID, PackageID: payload.PackageID, Status: payload.Status, IdempotencyKey: payload.IdempotencyKey, PaymentIntentID: payload.PaymentIntentID, PaymentReleaseID: payload.PaymentReleaseID, FailureReason: payload.FailureReason, DeliveredAt: payload.DeliveredAt, CompletedAt: payload.CompletedAt, DisputedAt: payload.DisputedAt, BuyerResponseDeadline: payload.BuyerResponseDeadline, RevisionCountUsed: payload.RevisionCountUsed, UpdatedAt: updatedAt})
 	if err != nil {
 		return fmt.Errorf("project order: %w", err)
 	}

@@ -1,6 +1,7 @@
 package migration
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -18,6 +19,12 @@ func (e *DependencyMissingError) Error() string {
 func (e *DependencyMissingError) Unwrap() error { return e.Cause }
 
 func isDependencyFailure(err error) bool {
+	if errors.Is(err, sql.ErrNoRows) {
+		// A dependent projection can arrive before the row it references. Park
+		// it for the pending-projection worker instead of retrying in the Kafka
+		// partition and holding later events behind it.
+		return true
+	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		return pgErr.Code == "23503"

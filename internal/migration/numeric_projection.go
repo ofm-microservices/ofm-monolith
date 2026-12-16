@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/google/uuid"
@@ -70,18 +71,38 @@ func normalizeProjectionIDs(ctx context.Context, tx *sqlx.Tx, event events.Envel
 	if err != nil {
 		return event, err
 	}
+	identities := make(map[projectionIdentity]struct{})
 	if _, err := uuid.Parse(event.AggregateID); err == nil {
-		id, resolveErr := resolver.ResolveOrCreate(ctx, entityType(event.AggregateType, ""), event.AggregateID)
-		if resolveErr != nil {
-			return event, resolveErr
-		}
-		event.AggregateID = fmt.Sprintf("%d", id)
+		identities[projectionIdentity{entityType: entityType(event.AggregateType, ""), uuidID: event.AggregateID}] = struct{}{}
 	}
 	var value any
 	if err := json.Unmarshal(event.Payload, &value); err != nil {
 		return event, fmt.Errorf("decode projection payload for numeric IDs: %w", err)
 	}
-	if err := normalizeJSON(ctx, resolver, value, ""); err != nil {
+	collectProjectionIdentities(value, "", identities)
+	ordered := make([]projectionIdentity, 0, len(identities))
+	for identity := range identities {
+		ordered = append(ordered, identity)
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].entityType != ordered[j].entityType {
+			return ordered[i].entityType < ordered[j].entityType
+		}
+		return ordered[i].uuidID < ordered[j].uuidID
+	})
+	resolved := make(map[projectionIdentity]int64, len(ordered))
+	for _, identity := range ordered {
+		id, resolveErr := resolver.ResolveExternalID(ctx, identity.entityType, identity.uuidID)
+		if resolveErr != nil {
+			return event, fmt.Errorf("resolve %s projection identity %s: %w", identity.entityType, identity.uuidID, resolveErr)
+		}
+		resolved[identity] = id
+	}
+	if _, err := uuid.Parse(event.AggregateID); err == nil {
+		id := resolved[projectionIdentity{entityType: entityType(event.AggregateType, ""), uuidID: event.AggregateID}]
+		event.AggregateID = fmt.Sprintf("%d", id)
+	}
+	if err := normalizeJSON(value, "", resolved); err != nil {
 		return event, err
 	}
 	payload, err := json.Marshal(value)
@@ -92,18 +113,42 @@ func normalizeProjectionIDs(ctx context.Context, tx *sqlx.Tx, event events.Envel
 	return event, nil
 }
 
-func normalizeJSON(ctx context.Context, resolver *persistence.ProjectionIdentityResolver, value any, field string) error {
+type projectionIdentity struct {
+	entityType string
+	uuidID     string
+}
+
+func collectProjectionIdentities(value any, field string, identities map[projectionIdentity]struct{}) {
 	switch node := value.(type) {
 	case map[string]any:
 		for key, child := range node {
-			if err := normalizeJSON(ctx, resolver, child, key); err != nil {
+			if text, ok := child.(string); ok && isEntityID(key) {
+				if _, err := uuid.Parse(text); err == nil {
+					identities[projectionIdentity{entityType: entityType("", key), uuidID: text}] = struct{}{}
+				}
+			}
+			collectProjectionIdentities(child, key, identities)
+		}
+	case []any:
+		for _, child := range node {
+			collectProjectionIdentities(child, field, identities)
+		}
+	}
+}
+
+func normalizeJSON(value any, field string, resolved map[projectionIdentity]int64) error {
+	switch node := value.(type) {
+	case map[string]any:
+		for key, child := range node {
+			if err := normalizeJSON(child, key, resolved); err != nil {
 				return err
 			}
 			if text, ok := node[key].(string); ok && isEntityID(key) {
 				if _, err := uuid.Parse(text); err == nil {
-					id, resolveErr := resolver.ResolveExternalID(ctx, entityType("", key), text)
-					if resolveErr != nil {
-						return resolveErr
+					identity := projectionIdentity{entityType: entityType("", key), uuidID: text}
+					id, ok := resolved[identity]
+					if !ok {
+						return fmt.Errorf("projection identity %s %s was not resolved", identity.entityType, identity.uuidID)
 					}
 					node[key] = fmt.Sprintf("%d", id)
 				}
@@ -111,7 +156,7 @@ func normalizeJSON(ctx context.Context, resolver *persistence.ProjectionIdentity
 		}
 	case []any:
 		for _, child := range node {
-			if err := normalizeJSON(ctx, resolver, child, field); err != nil {
+			if err := normalizeJSON(child, field, resolved); err != nil {
 				return err
 			}
 		}

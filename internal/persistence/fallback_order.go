@@ -64,6 +64,25 @@ func (s *Store) NormalizeFallbackOrderPayload(ctx context.Context, tx *sqlx.Tx, 
 			return nil, err
 		}
 	}
+	gigID := strings.TrimSpace(fmt.Sprint(fields["gig_id"]))
+	packageID := strings.TrimSpace(fmt.Sprint(fields["package_id"]))
+	snapshot, err := s.ResolveFallbackOrderSnapshot(ctx, tx, gigID, packageID)
+	if err != nil {
+		return nil, err
+	}
+	if !snapshot.GigPublished || !snapshot.PackageAvailable {
+		return nil, ErrFallbackGigNotPublished
+	}
+	fields["seller_id"] = snapshot.SellerID
+	fields["seller_username"] = snapshot.SellerUsername
+	fields["gig_title"] = snapshot.GigTitle
+	fields["picture_file_id"] = snapshot.PictureFileID
+	fields["package_tier"] = snapshot.PackageTitle
+	fields["package_description"] = snapshot.PackageDescription
+	fields["package_delivery_days"] = snapshot.DeliveryDays
+	fields["price_cents"] = snapshot.PriceCents
+	fields["currency"] = snapshot.Currency
+	fields["snapshot"] = snapshot
 	encoded, err := json.Marshal(fields)
 	if err != nil {
 		return nil, fmt.Errorf("encode fallback order payload: %w", err)

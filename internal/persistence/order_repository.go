@@ -25,6 +25,7 @@ type OrderRecord struct {
 	OrderID, SagaID, BuyerID, SellerUserID, SellerUsername, GigID, PackageID, Status, IdempotencyKey              string
 	PaymentIntentID, PaymentReleaseID, FailureReason, DeliveredAt, CompletedAt, DisputedAt, BuyerResponseDeadline string
 	RevisionCountUsed                                                                                             int32
+	UpdatedAt                                                                                                     time.Time
 }
 
 // OrderSnapshotRecord is the immutable gig/package view captured when an
@@ -164,10 +165,13 @@ func (r *OrderRepository) Deliver(ctx context.Context, tx *sqlx.Tx, rec Delivery
 	if err := tx.QueryRowContext(ctx, `SELECT buyer_id,seller_user_id,status FROM orders WHERE order_id=$1 FOR UPDATE`, rec.OrderID).Scan(&buyerID, &sellerID, &status); err != nil {
 		return err
 	}
-	if sellerID != rec.SellerID || status != "confirmed" {
+	if sellerID != rec.SellerID || (status != "confirmed" && status != "revision_requested") {
 		return fmt.Errorf("order is not ready for delivery")
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO order_deliveries (order_id,seller_id,delivery_message,created_at) VALUES ($1,$2,$3,now())`, rec.OrderID, rec.SellerID, rec.Message); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO order_deliveries (order_id,seller_id,delivery_message,created_at) VALUES ($1,$2,$3,now()) ON CONFLICT (order_id) DO UPDATE SET seller_id=EXCLUDED.seller_id,delivery_message=EXCLUDED.delivery_message,created_at=now()`, rec.OrderID, rec.SellerID, rec.Message); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM order_delivery_files WHERE order_id=$1`, rec.OrderID); err != nil {
 		return err
 	}
 	for idx, fileID := range rec.AttachmentIDs {
@@ -255,7 +259,10 @@ func (r *OrderRepository) ResolveDispute(ctx context.Context, tx *sqlx.Tx, order
 
 // Upsert projects a canonical order event into the monolith order table.
 func (r *OrderRepository) Upsert(ctx context.Context, rec OrderRecord) error {
-	_, err := r.exec.ExecContext(ctx, `INSERT INTO orders (order_id,saga_id,buyer_id,seller_user_id,seller_username,gig_id,package_id,status,idempotency_key,payment_intent_id,payment_release_id,failure_reason,delivered_at,completed_at,disputed_at,buyer_response_deadline,revision_count_used,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,CAST(NULLIF(CAST($10 AS TEXT),'') AS BIGINT),CAST(NULLIF(CAST($11 AS TEXT),'') AS BIGINT),NULLIF($12,''),NULLIF($13,'')::timestamptz,NULLIF($14,'')::timestamptz,NULLIF($15,'')::timestamptz,NULLIF($16,'')::timestamptz,$17,now(),now()) ON CONFLICT (order_id) DO UPDATE SET seller_username=COALESCE(NULLIF(EXCLUDED.seller_username,''),orders.seller_username),status=EXCLUDED.status,payment_intent_id=EXCLUDED.payment_intent_id,payment_release_id=EXCLUDED.payment_release_id,failure_reason=EXCLUDED.failure_reason,delivered_at=COALESCE(EXCLUDED.delivered_at,orders.delivered_at),completed_at=COALESCE(EXCLUDED.completed_at,orders.completed_at),disputed_at=COALESCE(EXCLUDED.disputed_at,orders.disputed_at),buyer_response_deadline=COALESCE(EXCLUDED.buyer_response_deadline,orders.buyer_response_deadline),revision_count_used=EXCLUDED.revision_count_used,updated_at=now()`, rec.OrderID, rec.SagaID, rec.BuyerID, rec.SellerUserID, rec.SellerUsername, rec.GigID, rec.PackageID, rec.Status, rec.IdempotencyKey, rec.PaymentIntentID, rec.PaymentReleaseID, rec.FailureReason, rec.DeliveredAt, rec.CompletedAt, rec.DisputedAt, rec.BuyerResponseDeadline, rec.RevisionCountUsed)
+	if rec.UpdatedAt.IsZero() {
+		rec.UpdatedAt = time.Now().UTC()
+	}
+	_, err := r.exec.ExecContext(ctx, `INSERT INTO orders (order_id,saga_id,buyer_id,seller_user_id,seller_username,gig_id,package_id,status,idempotency_key,payment_intent_id,payment_release_id,failure_reason,delivered_at,completed_at,disputed_at,buyer_response_deadline,revision_count_used,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,CAST(NULLIF(CAST($10 AS TEXT),'') AS BIGINT),CAST(NULLIF(CAST($11 AS TEXT),'') AS BIGINT),NULLIF($12,''),NULLIF($13,'')::timestamptz,NULLIF($14,'')::timestamptz,NULLIF($15,'')::timestamptz,NULLIF($16,'')::timestamptz,$17,now(),$18) ON CONFLICT (order_id) DO UPDATE SET seller_username=COALESCE(NULLIF(EXCLUDED.seller_username,''),orders.seller_username),status=CASE WHEN EXCLUDED.status='requirements_pending' AND orders.status<>'requirements_pending' THEN orders.status WHEN EXCLUDED.status='' THEN orders.status ELSE EXCLUDED.status END,payment_intent_id=EXCLUDED.payment_intent_id,payment_release_id=EXCLUDED.payment_release_id,failure_reason=EXCLUDED.failure_reason,delivered_at=COALESCE(EXCLUDED.delivered_at,orders.delivered_at),completed_at=COALESCE(EXCLUDED.completed_at,orders.completed_at),disputed_at=COALESCE(EXCLUDED.disputed_at,orders.disputed_at),buyer_response_deadline=COALESCE(EXCLUDED.buyer_response_deadline,orders.buyer_response_deadline),revision_count_used=EXCLUDED.revision_count_used,updated_at=EXCLUDED.updated_at WHERE EXCLUDED.updated_at >= orders.updated_at`, rec.OrderID, rec.SagaID, rec.BuyerID, rec.SellerUserID, rec.SellerUsername, rec.GigID, rec.PackageID, rec.Status, rec.IdempotencyKey, rec.PaymentIntentID, rec.PaymentReleaseID, rec.FailureReason, rec.DeliveredAt, rec.CompletedAt, rec.DisputedAt, rec.BuyerResponseDeadline, rec.RevisionCountUsed, rec.UpdatedAt)
 	return err
 }
 
