@@ -11,6 +11,10 @@ import (
 
 	"github.com/jmoiron/sqlx"
 	"github.com/ofm-microservices/ofm-common/pkg/resilience"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"ofm_backend/internal/observability"
 )
 
@@ -58,17 +62,29 @@ func TransactionFromContext(ctx context.Context) (*TransactionState, bool) {
 
 // CommitContext commits the request transaction and records ownership state.
 func CommitContext(ctx context.Context, tx *sqlx.Tx) error {
+	ctx, span := otel.Tracer("ofm-monolith").Start(ctx, "db.transaction.commit", trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(
+		attribute.String("db.system", "postgresql"),
+		attribute.String("db.operation", "commit"),
+	))
+	defer span.End()
 	if state, ok := TransactionFromContext(ctx); ok && state.Tx == tx {
 		if state.Committed {
 			return nil
 		}
 		if err := tx.Commit(); err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, "database transaction commit failed")
 			return err
 		}
 		state.Committed = true
 		return nil
 	}
-	return tx.Commit()
+	err := tx.Commit()
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "database transaction commit failed")
+	}
+	return err
 }
 
 // Store exposes the PostgreSQL operations needed by monolith application
@@ -196,6 +212,21 @@ func (s *Store) BeginTxx(ctx context.Context, opts *sql.TxOptions) (*sqlx.Tx, er
 	// every subsequent statement in an otherwise valid transaction. Individual
 	// statements are protected by the store breaker instead.
 	return s.db.BeginTxx(ctx, opts)
+}
+
+// CommitFallbackTransaction commits a gateway fallback write transaction and
+// traces the commit separately from the preceding handler and SQL statements.
+func (s *Store) CommitFallbackTransaction(ctx context.Context, tx *sqlx.Tx) error {
+	if tx == nil {
+		return fmt.Errorf("fallback transaction is nil")
+	}
+	if s == nil || s.obs == nil {
+		return tx.Commit()
+	}
+	_, _, done := s.obs.DBSpan(ctx, "transaction.commit", "migration_fallback_outbox")
+	err := tx.Commit()
+	done(err)
+	return err
 }
 
 // EnsureNumericUserReference materializes the minimal legacy user row needed

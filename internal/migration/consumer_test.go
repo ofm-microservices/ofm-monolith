@@ -2,8 +2,10 @@ package migration
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"regexp"
 	"strings"
@@ -27,6 +29,18 @@ func testConsumer(t *testing.T) (*Consumer, sqlmock.Sqlmock, func()) {
 	return &Consumer{db: persistence.New(sqlx.NewDb(db, "sqlmock"))}, mock, func() { _ = db.Close() }
 }
 
+func expectUnmappedProjectionIdentity(mock sqlmock.Sqlmock, entity, uuidID string, legacyID int64) {
+	lookup := regexp.QuoteMeta("SELECT legacy_id FROM migration_id_mapping WHERE entity_type=$1 AND uuid_id=$2::uuid")
+	mock.ExpectQuery(lookup).WithArgs(entity, uuidID).WillReturnError(sql.ErrNoRows)
+	mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")).
+		WithArgs(entity + ":" + uuidID).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(lookup).WithArgs(entity, uuidID).WillReturnError(sql.ErrNoRows)
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO migration_id_mapping")).
+		WithArgs(entity, uuidID).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(lookup).WithArgs(entity, uuidID).
+		WillReturnRows(sqlmock.NewRows([]string{"legacy_id"}).AddRow(legacyID))
+}
+
 func TestEntityTypeCanonicalizesAggregateAliases(t *testing.T) {
 	cases := map[string]string{
 		"users": "user", "gigs": "gig", "orders": "order",
@@ -37,6 +51,12 @@ func TestEntityTypeCanonicalizesAggregateAliases(t *testing.T) {
 		if got := entityType(aggregate, ""); got != expected {
 			t.Fatalf("entityType(%q) = %q, want %q", aggregate, got, expected)
 		}
+	}
+}
+
+func TestIsDependencyFailureRecognizesMissingProjectionRows(t *testing.T) {
+	if !isDependencyFailure(fmt.Errorf("resolve chat message participants: %w", sql.ErrNoRows)) {
+		t.Fatal("missing projected chat/order context must be deferred instead of blocking its Kafka partition")
 	}
 }
 
@@ -97,16 +117,15 @@ func TestConsumerProjectsFallbackOrderContextOutsideMappingOnlyMode(t *testing.T
 	raw, _ := json.Marshal(event)
 	expectClaim(mock, 1)
 	for i, identity := range []struct{ entity, id string }{
+		{"gig", "44444444-4444-7444-8444-444444444444"},
 		{"order", "11111111-1111-7111-8111-111111111111"},
+		{"package", "55555555-5555-7555-8555-555555555555"},
 		{"user", "22222222-2222-7222-8222-222222222222"},
 		{"user", "33333333-3333-7333-8333-333333333333"},
-		{"gig", "44444444-4444-7444-8444-444444444444"},
-		{"package", "55555555-5555-7555-8555-555555555555"},
 	} {
-		mock.ExpectExec(regexp.QuoteMeta("INSERT INTO migration_id_mapping")).WithArgs(identity.entity, identity.id).WillReturnResult(sqlmock.NewResult(0, 1))
-		mock.ExpectQuery(regexp.QuoteMeta("SELECT legacy_id FROM migration_id_mapping WHERE entity_type=$1 AND uuid_id=$2::uuid")).WithArgs(identity.entity, identity.id).WillReturnRows(sqlmock.NewRows([]string{"legacy_id"}).AddRow(int64(100 + i)))
+		expectUnmappedProjectionIdentity(mock, identity.entity, identity.id, int64(100+i))
 	}
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO migration_recovery_order_context")).WithArgs(int64(100), int64(101), int64(102), int64(103), int64(104), "payment_pending").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO migration_recovery_order_context")).WithArgs(int64(101), int64(103), int64(104), int64(100), int64(102), "payment_pending").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 	if err := c.process(context.Background(), raw); err != nil {
 		t.Fatal(err)
@@ -371,8 +390,12 @@ func TestConsumerProjectsRegistrationSagaSourceShapedRows(t *testing.T) {
 			raw, _ := json.Marshal(event)
 			expectClaim(mock, 1)
 			if tc.name == "session" {
+				lookup := regexp.QuoteMeta("SELECT legacy_id FROM migration_id_mapping WHERE entity_type=$1 AND uuid_id=$2::uuid")
+				mock.ExpectQuery(lookup).WithArgs("registration_client", sqlmock.AnyArg()).WillReturnError(sql.ErrNoRows)
+				mock.ExpectExec(regexp.QuoteMeta(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`)).WithArgs(sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectQuery(lookup).WithArgs("registration_client", sqlmock.AnyArg()).WillReturnError(sql.ErrNoRows)
 				mock.ExpectExec(regexp.QuoteMeta("INSERT INTO migration_id_mapping")).WithArgs("registration_client", sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
-				mock.ExpectQuery(regexp.QuoteMeta("SELECT legacy_id FROM migration_id_mapping")).WithArgs("registration_client", sqlmock.AnyArg()).WillReturnRows(sqlmock.NewRows([]string{"legacy_id"}).AddRow(int64(101)))
+				mock.ExpectQuery(lookup).WithArgs("registration_client", sqlmock.AnyArg()).WillReturnRows(sqlmock.NewRows([]string{"legacy_id"}).AddRow(int64(101)))
 			}
 			if tc.name == "step" {
 				mock.ExpectExec(regexp.QuoteMeta("INSERT INTO registration_saga_sessions")).WillReturnResult(sqlmock.NewResult(0, 1))
@@ -585,16 +608,15 @@ func TestConsumerProjectsOrderAggregate(t *testing.T) {
 	raw, _ := json.Marshal(event)
 	expectClaim(mock, 1)
 	for i, identity := range []struct{ entity, id string }{
+		{"gig", "77777777-7777-7777-7777-777777777777"},
 		{"order", "22222222-2222-2222-2222-222222222222"},
+		{"package", "88888888-8888-8888-8888-888888888888"},
 		{"user", "55555555-5555-5555-5555-555555555555"},
 		{"user", "66666666-6666-6666-6666-666666666666"},
-		{"gig", "77777777-7777-7777-7777-777777777777"},
-		{"package", "88888888-8888-8888-8888-888888888888"},
 	} {
-		mock.ExpectExec(regexp.QuoteMeta("INSERT INTO migration_id_mapping")).WithArgs(identity.entity, identity.id).WillReturnResult(sqlmock.NewResult(0, 1))
-		mock.ExpectQuery(regexp.QuoteMeta("SELECT legacy_id FROM migration_id_mapping WHERE entity_type=$1 AND uuid_id=$2::uuid")).WithArgs(identity.entity, identity.id).WillReturnRows(sqlmock.NewRows([]string{"legacy_id"}).AddRow(int64(100 + i)))
+		expectUnmappedProjectionIdentity(mock, identity.entity, identity.id, int64(100+i))
 	}
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO migration_recovery_order_context")).WithArgs(int64(100), int64(101), int64(102), int64(103), int64(104), "requirements_pending").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO migration_recovery_order_context")).WithArgs(int64(101), int64(103), int64(104), int64(100), int64(102), "requirements_pending").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO orders")).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 	if err := c.process(context.Background(), raw); err != nil {
@@ -613,16 +635,15 @@ func TestConsumerProjectsFundedOrderAsConfirmedForMonolithFallback(t *testing.T)
 	raw, _ := json.Marshal(event)
 	expectClaim(mock, 1)
 	for i, identity := range []struct{ entity, id string }{
+		{"gig", "77777777-7777-7777-7777-777777777777"},
 		{"order", orderID},
+		{"package", "88888888-8888-8888-8888-888888888888"},
 		{"user", "55555555-5555-5555-5555-555555555555"},
 		{"user", "66666666-6666-6666-6666-666666666666"},
-		{"gig", "77777777-7777-7777-7777-777777777777"},
-		{"package", "88888888-8888-8888-8888-888888888888"},
 	} {
-		mock.ExpectExec(regexp.QuoteMeta("INSERT INTO migration_id_mapping")).WithArgs(identity.entity, identity.id).WillReturnResult(sqlmock.NewResult(0, 1))
-		mock.ExpectQuery(regexp.QuoteMeta("SELECT legacy_id FROM migration_id_mapping WHERE entity_type=$1 AND uuid_id=$2::uuid")).WithArgs(identity.entity, identity.id).WillReturnRows(sqlmock.NewRows([]string{"legacy_id"}).AddRow(int64(200 + i)))
+		expectUnmappedProjectionIdentity(mock, identity.entity, identity.id, int64(200+i))
 	}
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO migration_recovery_order_context")).WithArgs(int64(200), int64(201), int64(202), int64(203), int64(204), "confirmed").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO migration_recovery_order_context")).WithArgs(int64(201), int64(203), int64(204), int64(200), int64(202), "confirmed").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO orders")).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 	if err := c.process(context.Background(), raw); err != nil {
@@ -854,10 +875,8 @@ func TestConsumerProjectsGigAggregate(t *testing.T) {
 	event := events.Envelope{EventID: "99999999-9999-9999-9999-999999999999", EventType: "gig-service.gigs.changed", SchemaVersion: 1, AggregateType: "gigs", AggregateID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", SourceService: "gig-service", Payload: json.RawMessage(`{"gig_id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","freelancer_id":"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb","seller_username":"seller","slug":"fixture-gig","status":"draft","title":"Fixture gig","currency":"USD","category_id":1}`)}
 	raw, _ := json.Marshal(event)
 	expectClaim(mock, 1)
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO migration_id_mapping")).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT legacy_id FROM migration_id_mapping")).WillReturnRows(sqlmock.NewRows([]string{"legacy_id"}).AddRow(101))
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO migration_id_mapping")).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT legacy_id FROM migration_id_mapping")).WillReturnRows(sqlmock.NewRows([]string{"legacy_id"}).AddRow(202))
+	expectUnmappedProjectionIdentity(mock, "gig", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", 101)
+	expectUnmappedProjectionIdentity(mock, "user", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", 202)
 	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO services")).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 	if err := c.process(context.Background(), raw); err != nil {

@@ -50,7 +50,7 @@ func (s *Store) EnsureFallbackChat(ctx context.Context, orderExternal, userExter
 		return fmt.Errorf("resolve fallback chat participant: %w", err)
 	}
 	var buyerID, sellerID, gigID, packageID int64
-	if err := s.db.QueryRowContext(ctx, `SELECT buyer_id, seller_user_id, gig_id, package_id FROM migration_recovery_order_context WHERE order_id=$1`, orderID).Scan(&buyerID, &sellerID, &gigID, &packageID); err != nil {
+	if err := loadFallbackChatOrderContext(ctx, s.db, orderID, &buyerID, &sellerID, &gigID, &packageID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("fallback chat order %d is not projected", orderID)
 		}
@@ -114,7 +114,7 @@ func (s *Store) EnsureFallbackChatTx(ctx context.Context, tx *sqlx.Tx, orderExte
 		return fmt.Errorf("resolve fallback chat participant: %w", err)
 	}
 	var buyerID, sellerID, gigID, packageID int64
-	if err := tx.QueryRowxContext(ctx, `SELECT buyer_id, seller_user_id, gig_id, package_id FROM migration_recovery_order_context WHERE order_id=$1`, orderID).Scan(&buyerID, &sellerID, &gigID, &packageID); err != nil {
+	if err := loadFallbackChatOrderContext(ctx, tx, orderID, &buyerID, &sellerID, &gigID, &packageID); err != nil {
 		return fmt.Errorf("load fallback chat order: %w", err)
 	}
 	if userID != buyerID && userID != sellerID {
@@ -152,8 +152,8 @@ func (s *Store) FallbackChatParticipants(ctx context.Context, orderExternal stri
 	if err != nil {
 		return "", "", fmt.Errorf("resolve fallback chat order: %w", err)
 	}
-	var buyerID, sellerID int64
-	if err := s.db.QueryRowContext(ctx, `SELECT buyer_id,seller_user_id FROM migration_recovery_order_context WHERE order_id=$1`, orderID).Scan(&buyerID, &sellerID); err != nil {
+	var buyerID, sellerID, gigID, packageID int64
+	if err := loadFallbackChatOrderContext(ctx, s.db, orderID, &buyerID, &sellerID, &gigID, &packageID); err != nil {
 		return "", "", fmt.Errorf("load fallback chat participants: %w", err)
 	}
 	resolve := func(legacyID int64) (string, error) {

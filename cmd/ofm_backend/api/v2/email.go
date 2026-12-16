@@ -115,7 +115,7 @@ func (h *Handler) sendOrderReceiptEmail(ctx context.Context, orderID string) err
 }
 
 func (h *Handler) sendLifecycleEmails(ctx context.Context, row *orderEmailContext, subjectKind, eventKind, message, status string) {
-	if row == nil {
+	if row == nil || os.Getenv("MIGRATION_FALLBACK_SKIP_EXTERNAL_SIDE_EFFECTS") == "true" {
 		return
 	}
 	subjectByRecipient := map[string]string{}

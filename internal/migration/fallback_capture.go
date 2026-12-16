@@ -15,6 +15,8 @@ import (
 	"ofm_backend/internal/persistence"
 )
 
+const fallbackRecoveryPrincipalLocalKey = "migration.fallback.recovery_principal_id"
+
 // FallbackCapture records a write that was accepted by the monolith after the
 // gateway failed to reach a gRPC owner. It is intentionally opt-in through
 // X-Command-ID so ordinary legacy traffic never becomes a recovery command.
@@ -88,10 +90,21 @@ func FallbackCapture(store *persistence.Store, topic string) fiber.Handler {
 				ctx.SetUserContext(persistence.WithTransaction(ctx.UserContext(), txState))
 				persistence.BindTransactionCarrier(ctx.Context(), txState)
 				defer func() {
-					if !txState.Committed {
+					if txState != nil && txState.Tx != nil && !txState.Committed {
 						_ = txState.Tx.Rollback()
 					}
 				}()
+				if principalID := strings.TrimSpace(ctx.Get("X-Recovery-Principal-ID")); principalID != "" {
+					ids, identityErr := store.NumericIDs()
+					if identityErr == nil {
+						principalID, identityErr = ids.ExternalPrincipal(ctx.Context(), principalID)
+					}
+					if identityErr != nil {
+						_ = prepareTx.Rollback()
+						return fiber.NewError(fiber.StatusServiceUnavailable, "fallback principal identity unavailable")
+					}
+					ctx.Locals(fallbackRecoveryPrincipalLocalKey, principalID)
+				}
 				// Allocate the canonical service UUID before the legacy handler
 				// runs. The legacy row still uses its reserved numeric identity,
 				// while the recovery command and the HTTP response expose this same
@@ -159,14 +172,6 @@ func FallbackCapture(store *persistence.Store, topic string) fiber.Handler {
 						return fiber.NewError(fiber.StatusServiceUnavailable, "fallback chat participant mapping unavailable")
 					}
 					ctx.Locals("migration.fallback.seller_id", sellerID)
-				}
-				if aggregateType == "order" && strings.HasSuffix(strings.ToLower(ctx.Path()), "/orders/start") {
-					originalPayload, _ := ctx.Locals("migration.fallback.original_payload").([]byte)
-					if sellerID, sellerErr := store.ResolveFallbackOrderSellerID(ctx.Context(), originalPayload); sellerErr != nil {
-						log.Printf("fallback order seller lookup failed command_id=%s: %v", commandID, sellerErr)
-					} else if sellerID != "" {
-						ctx.Locals("migration.fallback.seller_id", sellerID)
-					}
 				}
 				payload, payloadErr := FallbackPayload(ctx)
 				var nestedIdentities []fallbackNestedIdentity
@@ -312,7 +317,7 @@ func FallbackCapture(store *persistence.Store, topic string) fiber.Handler {
 			return nil
 		}
 		if txState != nil && !txState.Committed {
-			if err := txState.Tx.Commit(); err != nil {
+			if err := store.CommitFallbackTransaction(ctx.UserContext(), txState.Tx); err != nil {
 				return fmt.Errorf("commit fallback write transaction: %w", err)
 			}
 			txState.Committed = true
@@ -326,6 +331,10 @@ func FallbackCapture(store *persistence.Store, topic string) fiber.Handler {
 
 func fallbackEnvelope(ctx *fiber.Ctx, commandID, correlationID, idempotencyKey, aggregateType string, payload []byte) events.Envelope {
 	aggregateID, _ := ctx.Locals("migration.fallback.aggregate_id").(string)
+	recoveryPrincipalID, _ := ctx.Locals(fallbackRecoveryPrincipalLocalKey).(string)
+	if strings.TrimSpace(recoveryPrincipalID) == "" {
+		recoveryPrincipalID = strings.TrimSpace(ctx.Get("X-Recovery-Principal-ID"))
+	}
 	eventID, err := uuid.NewV7()
 	if err != nil {
 		eventID = uuid.Nil
@@ -334,7 +343,7 @@ func fallbackEnvelope(ctx *fiber.Ctx, commandID, correlationID, idempotencyKey, 
 		EventID: eventID.String(), CommandID: commandID, CorrelationID: correlationID,
 		CausationID: ctx.Get("X-Request-ID"), EventType: "recovery." + aggregateType + "." + fallbackOperation(ctx),
 		Operation: fallbackOperation(ctx), CommandMethod: ctx.Method(), CommandPath: ctx.OriginalURL(),
-		IdempotencyKey: idempotencyKey, RecoveryPrincipalID: strings.TrimSpace(ctx.Get("X-Recovery-Principal-ID")),
+		IdempotencyKey: idempotencyKey, RecoveryPrincipalID: recoveryPrincipalID,
 		RecoveryAccessToken: strings.TrimPrefix(strings.TrimSpace(ctx.Get("Authorization")), "Bearer "),
 		TestRunID:           strings.TrimSpace(ctx.Get("X-Test-Run-ID")),
 		RecoveryUsername:    strings.TrimSpace(ctx.Get("X-Recovery-Username")), RecoveryEmail: strings.TrimSpace(ctx.Get("X-Recovery-Email")),

@@ -1,9 +1,14 @@
 package websocketmanager
 
 import (
+	"context"
 	"sync"
 
 	"github.com/gofiber/contrib/websocket"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type connectionState struct {
@@ -45,13 +50,28 @@ func (w *webSocketManager) RemoveConnection(id string) {
 }
 
 func (w *webSocketManager) SendJSON(id string, payload any) error {
+	return w.SendJSONContext(context.Background(), id, payload)
+}
+
+// SendJSONContext sends one frame while preserving the originating request
+// trace across the synchronous WebSocket write.
+func (w *webSocketManager) SendJSONContext(ctx context.Context, id string, payload any) error {
 	w.mu.RLock()
 	state := w.connections[id]
 	w.mu.RUnlock()
 	if state == nil || state.conn == nil {
 		return nil
 	}
+	_, span := otel.Tracer("ofm-monolith").Start(ctx, "websocket.send", trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(
+		attribute.String("messaging.system", "websocket"),
+	))
+	defer span.End()
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	return state.conn.WriteJSON(payload)
+	err := state.conn.WriteJSON(payload)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "websocket write failed")
+	}
+	return err
 }

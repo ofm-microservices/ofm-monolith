@@ -4,6 +4,7 @@ import (
 	"context"
 	"regexp"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/jmoiron/sqlx"
@@ -36,6 +37,81 @@ func TestNumericIDResolverResolveBatchUsesOneSelect(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestNumericIDResolverExternalAnyUsesFallbackTransaction(t *testing.T) {
+	rawDB, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	rawDB.SetMaxOpenConns(1)
+	db := sqlx.NewDb(rawDB, "sqlmock")
+	resolver, err := NewNumericIDResolver(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mock.ExpectBegin()
+	query := mock.ExpectQuery(regexp.QuoteMeta(`SELECT uuid_id::text FROM migration_id_mapping WHERE legacy_id=$1 LIMIT 1`))
+	query.WithArgs(int64(1042)).WillReturnRows(sqlmock.NewRows([]string{"uuid_id"}).AddRow("01900000-0000-7000-8000-000000001042"))
+	mock.ExpectRollback()
+
+	tx, err := db.BeginTxx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(WithTransaction(context.Background(), &TransactionState{Tx: tx}), 100*time.Millisecond)
+	defer cancel()
+
+	got, err := resolver.ExternalAny(ctx, 1042)
+	if err != nil || got != "01900000-0000-7000-8000-000000001042" {
+		t.Fatalf("ExternalAny with a request transaction = %q, %v; want mapped UUID", got, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNumericIDResolverExternalPrincipalMapsLegacyUserToUUID(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	const legacyID = "96785126"
+	const userUUID = "01900000-0000-7000-8000-000000000026"
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT uuid_id::text FROM migration_id_mapping WHERE entity_type=$1 AND legacy_id=$2")).
+		WithArgs("user", int64(96785126)).
+		WillReturnRows(sqlmock.NewRows([]string{"uuid_id"}).AddRow(userUUID))
+	resolver, err := NewNumericIDResolver(sqlx.NewDb(db, "sqlmock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := resolver.ExternalPrincipal(context.Background(), legacyID)
+	if err != nil || got != userUUID {
+		t.Fatalf("ExternalPrincipal(%q) = %q, %v; want %q", legacyID, got, err, userUUID)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNumericIDResolverExternalPrincipalKeepsUUID(t *testing.T) {
+	resolver, err := NewNumericIDResolver(sqlx.NewDb(nil, "sqlmock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const value = "01900000-0000-7000-8000-000000000027"
+	got, err := resolver.ExternalPrincipal(context.Background(), value)
+	if err != nil || got != value {
+		t.Fatalf("ExternalPrincipal(%q) = %q, %v; want unchanged UUID", value, got, err)
 	}
 }
 

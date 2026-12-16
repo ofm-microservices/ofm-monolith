@@ -2,6 +2,7 @@ package migration
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"regexp"
 	"testing"
@@ -34,10 +35,15 @@ func TestNormalizeProjectionIDsResolvesAllIdentitiesInStableOrder(t *testing.T) 
 		{"user", "01900000-0000-7000-8000-000000000003", 13},
 	}
 	for _, identity := range identities {
+		lookup := regexp.QuoteMeta("SELECT legacy_id FROM migration_id_mapping WHERE entity_type=$1 AND uuid_id=$2::uuid")
+		mock.ExpectQuery(lookup).WithArgs(identity.entityType, identity.uuid).WillReturnError(sql.ErrNoRows)
+		mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")).
+			WithArgs(identity.entityType + ":" + identity.uuid).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(lookup).WithArgs(identity.entityType, identity.uuid).WillReturnError(sql.ErrNoRows)
 		mock.ExpectExec(regexp.QuoteMeta("INSERT INTO migration_id_mapping")).
 			WithArgs(identity.entityType, identity.uuid).WillReturnResult(sqlmock.NewResult(0, 1))
-		mock.ExpectQuery(regexp.QuoteMeta("SELECT legacy_id FROM migration_id_mapping")).
-			WithArgs(identity.entityType, identity.uuid).WillReturnRows(sqlmock.NewRows([]string{"legacy_id"}).AddRow(identity.legacyID))
+		mock.ExpectQuery(lookup).WithArgs(identity.entityType, identity.uuid).
+			WillReturnRows(sqlmock.NewRows([]string{"legacy_id"}).AddRow(identity.legacyID))
 	}
 
 	event := events.Envelope{

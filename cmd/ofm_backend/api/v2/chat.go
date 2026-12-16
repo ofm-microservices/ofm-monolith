@@ -375,7 +375,7 @@ func (h *Handler) createChatMessage(ctx context.Context, req CreateChatMessageRe
 	if err != nil {
 		return nil, err
 	}
-	h.publishChatMessage(chat, "chat_message_created", *view)
+	h.publishChatMessage(ctx, chat, "chat_message_created", *view)
 	return view, nil
 }
 
@@ -410,7 +410,7 @@ func (h *Handler) editChatMessage(ctx context.Context, req EditChatMessageReques
 	if err != nil {
 		return nil, err
 	}
-	h.publishChatMessage(chat, "chat_message_edited", *view)
+	h.publishChatMessage(ctx, chat, "chat_message_edited", *view)
 	return view, nil
 }
 
@@ -437,7 +437,7 @@ func (h *Handler) deleteChatMessage(ctx context.Context, req DeleteChatMessageRe
 	if err != nil {
 		return nil, err
 	}
-	h.publishChatMessage(chat, "chat_message_deleted", *view)
+	h.publishChatMessage(ctx, chat, "chat_message_deleted", *view)
 	return view, nil
 }
 
@@ -809,7 +809,7 @@ func (h *Handler) headObjectExists(ctx context.Context, storagePath string) (boo
 	return true, nil
 }
 
-func (h *Handler) publishChatMessage(chat *chatRow, eventType string, message ChatMessage) {
+func (h *Handler) publishChatMessage(ctx context.Context, chat *chatRow, eventType string, message ChatMessage) {
 	if h.ws == nil || chat == nil {
 		return
 	}
@@ -828,7 +828,7 @@ func (h *Handler) publishChatMessage(chat *chatRow, eventType string, message Ch
 		if strings.TrimSpace(recipient) == "" {
 			continue
 		}
-		_ = h.ws.SendJSON(recipient, request)
+		_ = h.ws.SendJSONContext(ctx, recipient, request)
 	}
 }
 

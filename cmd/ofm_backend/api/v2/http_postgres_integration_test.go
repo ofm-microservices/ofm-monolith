@@ -419,6 +419,8 @@ func TestMonolithV2SearchHTTPWithPostgresContainer(t *testing.T) {
 	}
 	orderReq.Header.Set("Authorization", "Bearer "+token)
 	orderReq.Header.Set("Content-Type", "application/json")
+	orderReq.Header.Set("X-Command-ID", "integration-order-start")
+	orderReq.Header.Set("X-Test-Run-ID", "integration-run")
 	orderResp, err := http.DefaultClient.Do(orderReq)
 	if err != nil {
 		t.Fatal(err)
@@ -448,6 +450,13 @@ func TestMonolithV2SearchHTTPWithPostgresContainer(t *testing.T) {
 	}
 	if snapshotCount != 1 || questionSnapshotCount != 1 {
 		t.Fatalf("order snapshots were not persisted: gig=%d questions=%d", snapshotCount, questionSnapshotCount)
+	}
+	var chatNotifications int
+	if err := db.GetContext(ctx, &chatNotifications, `SELECT COUNT(*) FROM migration_realtime_outbox WHERE aggregate_type='chat' AND aggregate_id=$1 AND payload->>'test_run_id'='integration-run' AND payload->>'type'='chat.created'`, createdOrder.OrderID); err != nil {
+		t.Fatal(err)
+	}
+	if chatNotifications != 2 {
+		t.Fatalf("fallback order chat should notify both participants in the committed transaction, got %d notifications", chatNotifications)
 	}
 	confirmReq, err := http.NewRequest(http.MethodPost, "http://"+listener.Addr().String()+"/api/v2/orders/"+createdOrder.OrderID+"/confirm", bytes.NewReader([]byte(`{"order_id":"`+createdOrder.OrderID+`"}`)))
 	if err != nil {

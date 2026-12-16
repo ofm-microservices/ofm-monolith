@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -71,7 +72,11 @@ type UserRoleRecord struct {
 // UpsertProfile projects a user profile event through the auth-owned
 // compatibility repository without replacing an existing password hash.
 func (r *AuthRepository) UpsertProfile(ctx context.Context, rec ProfileRecord) error {
-	_, err := r.exec.ExecContext(ctx, `INSERT INTO users (user_id,email,username,first_name,surname,password_hash,role,avatar_url,about,is_active,status,avatar_id,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,'','user',$6,$7,$8,COALESCE(NULLIF($9,''),'pending_registration'),CAST(NULLIF(CAST($10 AS TEXT),'') AS BIGINT),now(),now()) ON CONFLICT (user_id) DO UPDATE SET email=COALESCE(NULLIF(EXCLUDED.email,''),users.email),username=COALESCE(NULLIF(EXCLUDED.username,''),users.username),first_name=COALESCE(NULLIF(EXCLUDED.first_name,''),users.first_name),surname=COALESCE(NULLIF(EXCLUDED.surname,''),users.surname),avatar_url=COALESCE(NULLIF(EXCLUDED.avatar_url,''),users.avatar_url),about=COALESCE(NULLIF(EXCLUDED.about,''),users.about),is_active=CASE WHEN $11 THEN EXCLUDED.is_active ELSE users.is_active END,status=COALESCE(NULLIF(EXCLUDED.status,''),users.status),avatar_id=COALESCE(EXCLUDED.avatar_id,users.avatar_id),updated_at=now()`, rec.UserID, rec.Email, rec.Username, rec.FirstName, rec.Surname, rec.AvatarURL, rec.About, rec.IsActive, rec.Status, rec.AvatarID, rec.IsActiveSet)
+	projectedEmail := rec.Email
+	if strings.TrimSpace(projectedEmail) == "" {
+		projectedEmail = "pending+" + rec.UserID + "@invalid.local"
+	}
+	_, err := r.exec.ExecContext(ctx, `INSERT INTO users (user_id,email,username,first_name,surname,password_hash,role,avatar_url,about,is_active,status,avatar_id,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,'','user',$6,$7,$8,COALESCE(NULLIF($9,''),'pending_registration'),CAST(NULLIF(CAST($10 AS TEXT),'') AS BIGINT),now(),now()) ON CONFLICT (user_id) DO UPDATE SET email=CASE WHEN NULLIF($12,'') IS NOT NULL THEN EXCLUDED.email ELSE users.email END,username=COALESCE(NULLIF(EXCLUDED.username,''),users.username),first_name=COALESCE(NULLIF(EXCLUDED.first_name,''),users.first_name),surname=COALESCE(NULLIF(EXCLUDED.surname,''),users.surname),avatar_url=COALESCE(NULLIF(EXCLUDED.avatar_url,''),users.avatar_url),about=COALESCE(NULLIF(EXCLUDED.about,''),users.about),is_active=CASE WHEN $11 THEN EXCLUDED.is_active ELSE users.is_active END,status=COALESCE(NULLIF(EXCLUDED.status,''),users.status),avatar_id=COALESCE(EXCLUDED.avatar_id,users.avatar_id),updated_at=now()`, rec.UserID, projectedEmail, rec.Username, rec.FirstName, rec.Surname, rec.AvatarURL, rec.About, rec.IsActive, rec.Status, rec.AvatarID, rec.IsActiveSet, rec.Email)
 	return err
 }
 
@@ -216,11 +221,28 @@ func (r *AuthRepository) VerifySignupSession(ctx context.Context, sessionID, cli
 
 // CreateUser completes registration's user write in the supplied transaction.
 func (r *AuthRepository) CreateUser(ctx context.Context, tx *sqlx.Tx, user UserRecord) error {
-	if _, err := tx.ExecContext(ctx, `INSERT INTO users (user_id,client_id,email,username,first_name,surname,password_hash,role,avatar_url,about,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,'user','','',$8,$8)`, user.UserID, user.ClientID, user.Email, user.Username, user.FirstName, user.Surname, user.PasswordHash, user.CreatedAt); err != nil {
+	result, err := tx.ExecContext(ctx, `INSERT INTO users (user_id,client_id,email,username,first_name,surname,password_hash,role,avatar_url,about,is_active,status,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,'user','','',true,'active',$8,$8) ON CONFLICT (user_id) DO UPDATE SET client_id=EXCLUDED.client_id,email=EXCLUDED.email,username=EXCLUDED.username,first_name=EXCLUDED.first_name,surname=EXCLUDED.surname,password_hash=EXCLUDED.password_hash,is_active=true,status='active',updated_at=EXCLUDED.updated_at WHERE users.status='pending_registration' AND users.email=EXCLUDED.email AND users.username=EXCLUDED.username`, user.UserID, user.ClientID, user.Email, user.Username, user.FirstName, user.Surname, user.PasswordHash, user.CreatedAt)
+	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO auth_credentials (user_id,email,username,password_hash,email_verified,status,created_at,updated_at) VALUES ($1,$2,$3,$4,true,'email_verified',$5,$5)`, user.UserID, user.Email, user.Username, user.PasswordHash, user.CreatedAt); err != nil {
+	rows, err := result.RowsAffected()
+	if err != nil {
 		return err
+	}
+	if rows != 1 {
+		return errRegistrationIdentityNotPromotable
+	}
+
+	result, err = tx.ExecContext(ctx, `INSERT INTO auth_credentials (user_id,email,username,password_hash,email_verified,status,created_at,updated_at) VALUES ($1,$2,$3,$4,true,'email_verified',$5,$5) ON CONFLICT (user_id) DO UPDATE SET email=EXCLUDED.email,username=EXCLUDED.username,password_hash=EXCLUDED.password_hash,email_verified=true,status='email_verified',updated_at=EXCLUDED.updated_at WHERE auth_credentials.status='pending_registration' AND auth_credentials.email=EXCLUDED.email AND auth_credentials.username=EXCLUDED.username`, user.UserID, user.Email, user.Username, user.PasswordHash, user.CreatedAt)
+	if err != nil {
+		return err
+	}
+	rows, err = result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows != 1 {
+		return errRegistrationIdentityNotPromotable
 	}
 	return nil
 }
