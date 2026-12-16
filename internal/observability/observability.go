@@ -76,35 +76,38 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 func (r *Runtime) HTTPMiddleware() fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		started := time.Now()
-		requestID := strings.TrimSpace(c.Get("X-Request-ID"))
+		requestID := strings.Clone(strings.TrimSpace(c.Get("X-Request-ID")))
 		if requestID == "" {
 			requestID = uuid.NewString()
 		}
 		c.Set("X-Request-ID", requestID)
 		parent := otel.GetTextMapPropagator().Extract(c.UserContext(), fiberHeaderCarrier{header: &c.Request().Header})
-		ctx, span := r.Tracer.Start(parent, c.Method()+" "+c.Path(), trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(
-			attribute.String("http.request_id", requestID), attribute.String("http.method", c.Method()), attribute.String("http.route", c.Path()),
+		method := strings.Clone(c.Method())
+		path := strings.Clone(c.Path())
+		ctx, span := r.Tracer.Start(parent, method+" "+path, trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(
+			attribute.String("http.request_id", requestID), attribute.String("http.method", method),
 		))
 		c.SetUserContext(ctx)
 		err := c.Next()
 		status := c.Response().StatusCode()
-		span.SetAttributes(attribute.Int("http.status_code", status), attribute.Int64("http.duration_ms", time.Since(started).Milliseconds()))
+		route := strings.Clone(c.Route().Path)
+		if route == "" {
+			route = path
+		}
+		span.SetName(method + " " + route)
+		span.SetAttributes(attribute.String("http.route", route), attribute.Int("http.status_code", status), attribute.Int64("http.duration_ms", time.Since(started).Milliseconds()))
 		if err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 		}
 		span.End()
 		if r.Meter != nil {
-			route := c.Route().Path
-			if route == "" {
-				route = c.Path()
-			}
-			r.Meter.ObserveHTTP(c.Method(), route, fmt.Sprintf("%dxx", status/100), time.Since(started), len(c.Body()), len(c.Response().Body()))
+			r.Meter.ObserveHTTP(method, route, fmt.Sprintf("%dxx", status/100), time.Since(started), len(c.Body()), len(c.Response().Body()))
 		}
 		if r.Logger != nil {
 			fields := []logging.Field{
 				logging.String("request_id", requestID),
-				logging.Operation(c.Method() + " " + c.Path()),
+				logging.Operation(method + " " + route),
 				logging.Int("status", status),
 				logging.DurationMS(time.Since(started)),
 			}
@@ -119,7 +122,7 @@ type fiberHeaderCarrier struct {
 	header interface{ Peek(string) []byte }
 }
 
-func (c fiberHeaderCarrier) Get(key string) string { return string(c.header.Peek(key)) }
+func (c fiberHeaderCarrier) Get(key string) string { return strings.Clone(string(c.header.Peek(key))) }
 func (c fiberHeaderCarrier) Set(string, string)    {}
 func (c fiberHeaderCarrier) Keys() []string        { return []string{"traceparent", "tracestate", "baggage"} }
 

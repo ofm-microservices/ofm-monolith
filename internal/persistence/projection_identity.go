@@ -77,13 +77,43 @@ func (r *ProjectionIdentityResolver) ResolveOrCreate(ctx context.Context, entity
 			return 0, fmt.Errorf("read fallback question identity: %w", err)
 		}
 	}
+	var id int64
+	err := r.tx.GetContext(ctx, &id, `SELECT legacy_id FROM migration_id_mapping WHERE entity_type=$1 AND uuid_id=$2::uuid`, entityType, uuidID)
+	if err == nil {
+		return id, nil
+	}
+	if err != sql.ErrNoRows {
+		return 0, fmt.Errorf("read projection identity mapping: %w", err)
+	}
+	// Several projection consumers may observe the same not-yet-mapped UUID
+	// concurrently. Lock only the create path: taking this transaction-scoped
+	// lock for already mapped users/gigs serialized unrelated projection events
+	// that shared popular identities for the lifetime of each projection.
+	if _, err := r.tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, entityType+":"+uuidID); err != nil {
+		return 0, fmt.Errorf("lock projection identity mapping: %w", err)
+	}
+	if entityType == "question" {
+		err := r.tx.GetContext(ctx, &id, `SELECT m.legacy_id FROM migration_id_mapping m JOIN service_questions q ON q.question_id=m.legacy_id WHERE m.entity_type='gig' AND m.uuid_id=$1::uuid LIMIT 1`, uuidID)
+		if err == nil {
+			return id, nil
+		}
+		if err != sql.ErrNoRows {
+			return 0, fmt.Errorf("read fallback question identity: %w", err)
+		}
+	}
+	err = r.tx.GetContext(ctx, &id, `SELECT legacy_id FROM migration_id_mapping WHERE entity_type=$1 AND uuid_id=$2::uuid`, entityType, uuidID)
+	if err == nil {
+		return id, nil
+	}
+	if err != sql.ErrNoRows {
+		return 0, fmt.Errorf("recheck projection identity mapping: %w", err)
+	}
 	if _, err := r.tx.ExecContext(ctx, `
 		INSERT INTO migration_id_mapping (entity_type, uuid_id)
 		VALUES ($1, $2::uuid)
 		ON CONFLICT (entity_type, uuid_id) DO NOTHING`, entityType, uuidID); err != nil {
 		return 0, fmt.Errorf("create projection identity mapping: %w", err)
 	}
-	var id int64
 	if err := r.tx.GetContext(ctx, &id, `SELECT legacy_id FROM migration_id_mapping WHERE entity_type=$1 AND uuid_id=$2::uuid`, entityType, uuidID); err != nil {
 		return 0, fmt.Errorf("read projection identity mapping: %w", err)
 	}

@@ -259,12 +259,9 @@ func (h *Handler) GetGigDraft(ctx *fiber.Ctx) error {
 	if err != nil {
 		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "gig not found"})
 	}
-	if strings.TrimSpace(ctx.Get("X-Read-Fallback-Attempt")) != "" && (!gig.PackagesCompleted || len(gig.Packages) == 0) {
-		if h.log != nil {
-			h.log.Warn("legacy gig projection is not ready", logging.String("gig_id", gig.GigID), logging.Int("package_count", len(gig.Packages)), logging.String("packages_completed", strconv.FormatBool(gig.PackagesCompleted)), logging.String("operation", "migration.read_fallback.projection_not_ready"))
-		}
-		return ctx.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "projection_not_ready"})
-	}
+	// Draft reads must expose incomplete state: follow-up writes such as package
+	// creation are what make a draft complete. Requiring packages here prevents
+	// clients from reading a newly created draft before they can add them.
 	return ctx.Status(fiber.StatusOK).JSON(gig)
 }
 
@@ -584,6 +581,104 @@ func (h *Handler) loadGig(ctx context.Context, gigID, ownerID string, includePub
 	}
 	g.Media = media
 	return g, nil
+}
+
+// loadGigForOrder reads only the gig snapshot needed to start an order. The
+// general gig loader also reads gallery media, which is unrelated to order
+// creation and adds another database round trip to this latency-sensitive path.
+func (h *Handler) loadGigForOrder(ctx context.Context, gigID, ownerID string) (Gig, error) {
+	type gigRow struct {
+		GigID                 string     `db:"gig_id"`
+		FreelancerID          string     `db:"seller_user_id"`
+		SellerUsername        string     `db:"seller_username"`
+		Slug                  string     `db:"slug"`
+		Title                 string     `db:"title"`
+		Description           string     `db:"description"`
+		ShortInfo             string     `db:"short_info"`
+		CategoryID            int64      `db:"category_id"`
+		Currency              string     `db:"currency"`
+		Status                string     `db:"status"`
+		BasicInfoCompleted    bool       `db:"basic_info_completed"`
+		PackagesCompleted     bool       `db:"packages_completed"`
+		RequirementsCompleted bool       `db:"requirements_completed"`
+		MediaCompleted        bool       `db:"media_completed"`
+		PictureFileID         string     `db:"picture_file_id"`
+		PictureURL            string     `db:"picture_url"`
+		PublishedAt           *time.Time `db:"published_at"`
+		CreatedAt             time.Time  `db:"created_at"`
+		UpdatedAt             time.Time  `db:"updated_at"`
+	}
+	var row gigRow
+	if err := h.db.GetContext(ctx, &row, `
+		SELECT gig_id, seller_user_id, seller_username, slug, title, description, short_info, COALESCE(category_id, 0) AS category_id, currency,
+		       status, basic_info_completed, packages_completed, requirements_completed, media_completed,
+		       COALESCE(picture_file_id::text, '') AS picture_file_id, picture_url, published_at, created_at, updated_at
+		FROM services
+		WHERE gig_id=$1
+	`, gigID); err != nil {
+		return Gig{}, err
+	}
+	if ownerID != "" && row.FreelancerID != ownerID {
+		return Gig{}, sql.ErrNoRows
+	}
+	gig := Gig{
+		GigID: row.GigID, FreelancerID: row.FreelancerID, SellerUsername: row.SellerUsername,
+		Slug: row.Slug, Title: row.Title, Description: row.Description, ShortInfo: row.ShortInfo,
+		CategoryID: row.CategoryID, Currency: row.Currency, Status: row.Status,
+		BasicInfoCompleted: row.BasicInfoCompleted, PackagesCompleted: row.PackagesCompleted,
+		RequirementsCompleted: row.RequirementsCompleted, MediaCompleted: row.MediaCompleted,
+		PictureFileID: row.PictureFileID, PictureURL: row.PictureURL,
+		CreatedAt: row.CreatedAt.UTC().Format(time.RFC3339Nano), UpdatedAt: row.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	}
+	if row.PublishedAt != nil {
+		gig.PublishedAt = row.PublishedAt.UTC().Format(time.RFC3339Nano)
+	}
+
+	type packageRow struct {
+		ID           string `db:"package_id"`
+		GigID        string `db:"gig_id"`
+		Tier         string `db:"tier"`
+		Description  string `db:"description"`
+		DeliveryDays int32  `db:"delivery_days"`
+		PriceCents   int64  `db:"price_cents"`
+		SortOrder    int32  `db:"sort_order"`
+	}
+	packageRows := make([]packageRow, 0, 3)
+	if err := h.db.SelectContext(ctx, &packageRows, `
+		SELECT package_id, gig_id, tier, description, delivery_days, price_cents, sort_order
+		FROM packages
+		WHERE gig_id=$1
+		ORDER BY sort_order, package_id
+	`, gigID); err != nil {
+		return Gig{}, err
+	}
+	packages := make([]GigPackage, 0, len(packageRows))
+	for _, pkg := range packageRows {
+		packages = append(packages, GigPackage{ID: pkg.ID, GigID: pkg.GigID, Tier: pkg.Tier, Description: pkg.Description, DeliveryDays: pkg.DeliveryDays, PriceCents: pkg.PriceCents, SortOrder: pkg.SortOrder})
+	}
+	gig.Packages = packages
+
+	type questionRow struct {
+		ID        string `db:"question_id"`
+		GigID     string `db:"gig_id"`
+		Content   string `db:"content"`
+		SortOrder int32  `db:"sort_order"`
+	}
+	questionRows := make([]questionRow, 0)
+	if err := h.db.SelectContext(ctx, &questionRows, `
+		SELECT question_id, gig_id, content, sort_order
+		FROM service_questions
+		WHERE gig_id=$1
+		ORDER BY sort_order, question_id
+	`, gigID); err != nil {
+		return Gig{}, err
+	}
+	questions := make([]GigQuestion, 0, len(questionRows))
+	for _, question := range questionRows {
+		questions = append(questions, GigQuestion{ID: question.ID, GigID: question.GigID, Content: question.Content, SortOrder: question.SortOrder})
+	}
+	gig.Questions = questions
+	return gig, nil
 }
 
 func (h *Handler) loadGigBySlug(ctx context.Context, ownerID, slug string) (Gig, error) {

@@ -8,6 +8,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jmoiron/sqlx"
+	"ofm_backend/internal/persistence"
 )
 
 func (s *paymentService) SettleFakePayment(ctx context.Context, cmd SettleFakePaymentCommand) error {
@@ -38,7 +41,12 @@ func (s *paymentService) SettleFakePayment(ctx context.Context, cmd SettleFakePa
 	if err != nil {
 		return err
 	}
-	tx, err := s.db.BeginTxx(ctx, nil)
+	var tx *sqlx.Tx
+	if state, ok := persistence.TransactionFromContext(ctx); ok {
+		tx = state.Tx
+	} else {
+		tx, err = s.db.BeginTxx(ctx, nil)
+	}
 	if err != nil {
 		return fmt.Errorf("begin fake Stripe settlement: %w", err)
 	}
@@ -60,7 +68,7 @@ func (s *paymentService) SettleFakePayment(ctx context.Context, cmd SettleFakePa
 	if rows, err := result.RowsAffected(); err != nil || rows != 1 {
 		return fmt.Errorf("order is not awaiting payment")
 	}
-	if err := tx.Commit(); err != nil {
+	if err := persistence.CommitContext(ctx, tx); err != nil {
 		return fmt.Errorf("commit fake Stripe settlement: %w", err)
 	}
 	return nil

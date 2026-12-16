@@ -157,7 +157,75 @@ func (h *Handler) enqueueRealtimeOrderEvent(ctx context.Context, tx *sqlx.Tx, re
 	return nil
 }
 
+// enqueueRealtimeChatCreated records the fallback-created chat notification
+// beside the order and chat rows so clients can observe background creation
+// even while the owning chat service is unavailable.
+func (h *Handler) enqueueRealtimeChatCreated(ctx context.Context, tx *sqlx.Tx, orderID, buyerID, sellerID, testRunID string) error {
+	if tx == nil {
+		return fmt.Errorf("realtime chat outbox transaction is nil")
+	}
+	resolveUser := func(value string) (string, error) {
+		id, parseErr := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		if parseErr != nil {
+			return strings.TrimSpace(value), nil
+		}
+		if h.ids == nil {
+			return "", fmt.Errorf("numeric identity resolver is unavailable")
+		}
+		return h.ids.External(ctx, "user", id)
+	}
+	resolveOrder := func(value string) (string, error) {
+		id, parseErr := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		if parseErr != nil {
+			return strings.TrimSpace(value), nil
+		}
+		if h.ids == nil {
+			return "", fmt.Errorf("numeric identity resolver is unavailable")
+		}
+		return h.ids.ExternalAny(ctx, id)
+	}
+	externalOrderID, err := resolveOrder(orderID)
+	if err != nil {
+		return fmt.Errorf("resolve realtime chat order identity: %w", err)
+	}
+	externalBuyerID, err := resolveUser(buyerID)
+	if err != nil {
+		return fmt.Errorf("resolve realtime chat buyer identity: %w", err)
+	}
+	externalSellerID, err := resolveUser(sellerID)
+	if err != nil {
+		return fmt.Errorf("resolve realtime chat seller identity: %w", err)
+	}
+	payload, err := json.Marshal(map[string]string{
+		"order_id":  externalOrderID,
+		"buyer_id":  externalBuyerID,
+		"seller_id": externalSellerID,
+	})
+	if err != nil {
+		return fmt.Errorf("encode chat-created notification: %w", err)
+	}
+	for _, userID := range []string{externalBuyerID, externalSellerID} {
+		eventID := uuid.NewString()
+		delivery, marshalErr := json.Marshal(realtimeOrderDelivery{
+			EventID: eventID, OperationID: externalOrderID, AggregateType: "chat",
+			AggregateID: externalOrderID, OccurredAt: time.Now().UTC(), TestRunID: testRunID,
+			UserID: userID, DeliveryScope: "user", Type: "chat.created", Payload: payload,
+		})
+		if marshalErr != nil {
+			return fmt.Errorf("encode realtime chat delivery: %w", marshalErr)
+		}
+		if err := persistence.NewRealtimeOutboxRepository(tx).EnqueueAggregate(ctx, eventID, "chat", externalOrderID, delivery); err != nil {
+			return fmt.Errorf("enqueue realtime chat notification for user %s: %w", userID, err)
+		}
+	}
+	return nil
+}
+
 func (h *Handler) publishOrderEvent(recipientIDs []string, event backendOrderEvent) {
+	h.publishOrderEventContext(context.Background(), recipientIDs, event)
+}
+
+func (h *Handler) publishOrderEventContext(ctx context.Context, recipientIDs []string, event backendOrderEvent) {
 	if h == nil || h.ws == nil {
 		return
 	}
@@ -181,6 +249,6 @@ func (h *Handler) publishOrderEvent(recipientIDs []string, event backendOrderEve
 			continue
 		}
 		seen[id] = struct{}{}
-		_ = h.ws.SendJSON(id, request)
+		_ = h.ws.SendJSONContext(ctx, id, request)
 	}
 }

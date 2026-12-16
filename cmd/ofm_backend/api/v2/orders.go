@@ -13,6 +13,10 @@ import (
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/ofm-microservices/ofm-common/pkg/logging"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"ofm_backend/internal/persistence"
 )
 
@@ -105,7 +109,7 @@ func (h *Handler) CreateOrder(ctx *fiber.Ctx) error {
 		}
 	}
 
-	gig, err := h.loadGig(ctx.Context(), req.GigID, "", true)
+	gig, err := h.loadGigForOrder(ctx.Context(), req.GigID, "")
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "gig not found"})
@@ -183,6 +187,11 @@ func (h *Handler) CreateOrder(ctx *fiber.Ctx) error {
 	}
 	if err := h.ensureOrderChatTx(ctx.Context(), tx, orderID, buyerID, gig.FreelancerID); err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to create order chat"})
+	}
+	if strings.TrimSpace(ctx.Get("X-Command-ID")) != "" {
+		if err := h.enqueueRealtimeChatCreated(ctx.Context(), tx, orderID, buyerID, gig.FreelancerID, ctx.Get("X-Test-Run-ID")); err != nil {
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to notify order chat creation"})
+		}
 	}
 	if err := persistence.CommitContext(ctx.Context(), tx); err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to create order"})
@@ -414,6 +423,8 @@ func (h *Handler) DeliverOrder(ctx *fiber.Ctx) error {
 }
 
 func (h *Handler) AcceptDelivery(ctx *fiber.Ctx) error {
+	tracer := otel.Tracer("ofm-monolith")
+	requestCtx := ctx.UserContext()
 	var req AcceptDeliveryRequest
 	if err := ctx.BodyParser(&req); err != nil && err.Error() != "EOF" {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid request body"})
@@ -423,13 +434,26 @@ func (h *Handler) AcceptDelivery(ctx *fiber.Ctx) error {
 		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})
 	}
 	orderID := ctx.Params("order_id")
-	tx, err := h.db.BeginTxx(ctx.Context(), nil)
+	beginCtx, beginSpan := tracer.Start(requestCtx, "db.transaction.begin", trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(
+		attribute.String("db.system", "postgresql"),
+	))
+	tx, err := h.db.BeginTxx(beginCtx, nil)
+	beginSpan.End()
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to accept order"})
 	}
 	defer func() { _ = tx.Rollback() }()
 	var buyerID, sellerID, status string
-	if err := tx.QueryRowContext(ctx.Context(), `SELECT buyer_id, seller_user_id, status FROM orders WHERE order_id=$1`, orderID).Scan(&buyerID, &sellerID, &status); err != nil {
+	loadCtx, loadSpan := tracer.Start(requestCtx, "db.order.accept.load", trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(
+		attribute.String("db.system", "postgresql"), attribute.String("db.operation", "select"), attribute.String("db.table", "orders"),
+	))
+	err = tx.QueryRowContext(loadCtx, `SELECT buyer_id, seller_user_id, status FROM orders WHERE order_id=$1`, orderID).Scan(&buyerID, &sellerID, &status)
+	if err != nil {
+		loadSpan.RecordError(err)
+		loadSpan.SetStatus(codes.Error, "load order for acceptance failed")
+	}
+	loadSpan.End()
+	if err != nil {
 		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "order not found"})
 	}
 	if sellerID == userID {
@@ -441,27 +465,54 @@ func (h *Handler) AcceptDelivery(ctx *fiber.Ctx) error {
 	if status != "delivered" {
 		return ctx.Status(fiber.StatusPreconditionFailed).JSON(fiber.Map{"error": "order is not ready for acceptance"})
 	}
-	if err := h.orders.Accept(ctx.Context(), tx, orderID, userID); err != nil {
+	acceptCtx, acceptSpan := tracer.Start(requestCtx, "db.order.accept.transition", trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(
+		attribute.String("db.system", "postgresql"), attribute.String("db.table", "orders"),
+	))
+	err = h.orders.Accept(acceptCtx, tx, orderID, userID)
+	if err != nil {
+		acceptSpan.RecordError(err)
+		acceptSpan.SetStatus(codes.Error, "order acceptance transition failed")
+	}
+	acceptSpan.End()
+	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to accept order"})
 	}
-	if err := h.closeOrderChatTx(ctx.Context(), tx, orderID, chatCloseReasonOrderCompleted); err != nil {
+	chatCtx, chatSpan := tracer.Start(requestCtx, "db.order.accept.close_chat", trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(
+		attribute.String("db.system", "postgresql"), attribute.String("db.table", "chats"),
+	))
+	err = h.closeOrderChatTx(chatCtx, tx, orderID, chatCloseReasonOrderCompleted)
+	if err != nil {
+		chatSpan.RecordError(err)
+		chatSpan.SetStatus(codes.Error, "close completed order chat failed")
+	}
+	chatSpan.End()
+	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to accept order"})
 	}
-	if err := h.enqueueRealtimeOrderEvent(ctx.Context(), tx, []string{buyerID, sellerID}, backendOrderEvent{Event: "order.completed", OrderID: orderID, Status: "completed", CurrentStep: "completed", ActorID: userID}, ctx.Get("X-Test-Run-ID")); err != nil {
+	outboxCtx, outboxSpan := tracer.Start(requestCtx, "db.order.accept.enqueue_realtime", trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(
+		attribute.String("db.system", "postgresql"), attribute.String("db.operation", "insert"), attribute.String("db.table", "realtime_outbox"),
+	))
+	err = h.enqueueRealtimeOrderEvent(outboxCtx, tx, []string{buyerID, sellerID}, backendOrderEvent{Event: "order.completed", OrderID: orderID, Status: "completed", CurrentStep: "completed", ActorID: userID}, ctx.Get("X-Test-Run-ID"))
+	if err != nil {
+		outboxSpan.RecordError(err)
+		outboxSpan.SetStatus(codes.Error, "enqueue order completion notification failed")
+	}
+	outboxSpan.End()
+	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to accept order"})
 	}
-	if err := persistence.CommitContext(ctx.Context(), tx); err != nil {
+	if err := persistence.CommitContext(requestCtx, tx); err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to accept order"})
 	}
-	h.publishOrderEvent([]string{buyerID, sellerID}, backendOrderEvent{
+	h.publishOrderEventContext(requestCtx, []string{buyerID, sellerID}, backendOrderEvent{
 		Event:       "order.accepted",
 		OrderID:     orderID,
 		Status:      "completed",
 		CurrentStep: "completed",
 		ActorID:     userID,
 	})
-	if row, err := h.loadOrderEmailContext(ctx.Context(), orderID); err == nil {
-		h.sendLifecycleEmails(ctx.Context(), row, "completion", "order_completed", "The buyer accepted the delivery and funds were released.", "completed")
+	if row, err := h.loadOrderEmailContext(requestCtx, orderID); err == nil {
+		h.sendLifecycleEmails(requestCtx, row, "completion", "order_completed", "The buyer accepted the delivery and funds were released.", "completed")
 	}
 	return ctx.Status(fiber.StatusOK).JSON(AcceptDeliveryResult{OrderID: orderID, Status: "completed", CurrentStep: "completed"})
 }

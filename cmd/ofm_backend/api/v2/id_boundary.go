@@ -189,6 +189,9 @@ func pathEntityType(path string, offset int) string {
 		case "chats", "chat":
 			return "chat"
 		case "messages", "message":
+			// The legacy monolith stores chat-message identity mappings under
+			// "message". Keep this HTTP boundary aligned with the projection's
+			// mapping key so fallback mutations address the projected row.
 			return "message"
 		case "files", "attachments", "file":
 			return "file"

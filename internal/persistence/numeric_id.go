@@ -349,12 +349,30 @@ func (r *NumericIDResolver) External(ctx context.Context, entityType string, id 
 	return value, nil
 }
 
+// ExternalPrincipal normalizes a legacy numeric user principal to the UUID
+// expected by service-owned recovery consumers, leaving nonnumeric principals
+// unchanged for compatibility with existing UUID and username tokens.
+func (r *NumericIDResolver) ExternalPrincipal(ctx context.Context, principal string) (string, error) {
+	value := strings.TrimSpace(principal)
+	id, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || id <= 0 {
+		return value, nil
+	}
+	return r.External(ctx, "user", id)
+}
+
 // ExternalAny performs reverse lookup for response fields whose entity type is
 // known only after serialization. Legacy IDs are globally allocated, so the
 // mapping remains unambiguous.
 func (r *NumericIDResolver) ExternalAny(ctx context.Context, id int64) (string, error) {
 	var value string
-	if err := r.db.GetContext(ctx, &value, `SELECT uuid_id::text FROM migration_id_mapping WHERE legacy_id=$1 LIMIT 1`, id); err != nil {
+	var getter interface {
+		GetContext(context.Context, interface{}, string, ...interface{}) error
+	} = r.db
+	if state, ok := TransactionFromContext(ctx); ok {
+		getter = state.Tx
+	}
+	if err := getter.GetContext(ctx, &value, `SELECT uuid_id::text FROM migration_id_mapping WHERE legacy_id=$1 LIMIT 1`, id); err != nil {
 		return "", fmt.Errorf("reverse-resolve external ID: %w", err)
 	}
 	return value, nil

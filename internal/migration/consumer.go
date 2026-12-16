@@ -445,17 +445,17 @@ func (c *Consumer) process(ctx context.Context, raw []byte) error {
 		}
 		return tx.Commit()
 	}
+	// Keep the canonical UUID event intact for dependency retries. Resolve the
+	// aggregate and every UUID reference in one sorted pass before any projector
+	// writes recovery context. Resolving the aggregate separately first can
+	// invert advisory-lock order against another event resolving related IDs.
+	canonicalEvent := event
 	if c.identityMapping {
-		identityID := eventIdentityID(event)
-		if _, err := uuid.Parse(identityID); err == nil {
-			resolver, resolverErr := persistence.NewProjectionIdentityResolver(tx)
-			if resolverErr != nil {
-				return resolverErr
-			}
-			if _, resolverErr = resolver.EnsureCanonicalIdentity(ctx, entityType(event.AggregateType, ""), identityID); resolverErr != nil {
-				return fmt.Errorf("record canonical projection identity: %w", resolverErr)
-			}
+		normalized, normalizeErr := normalizeProjectionIDs(ctx, tx, event)
+		if normalizeErr != nil {
+			return fmt.Errorf("normalize projection IDs: %w", normalizeErr)
 		}
+		event = normalized
 	}
 	if event.AggregateVersion > 0 {
 		var latest int64
@@ -484,17 +484,6 @@ func (c *Consumer) process(ctx context.Context, raw []byte) error {
 		if err := projectRecoveryOrderContext(ctx, tx, event); err != nil {
 			return fmt.Errorf("project recovery order context: %w", err)
 		}
-	}
-	// Keep the canonical UUID event intact for dependency retries. Numeric
-	// normalization is projection-specific and must not destroy identifiers
-	// needed when a dependent entity arrives later.
-	canonicalEvent := event
-	if c.identityMapping {
-		normalized, normalizeErr := normalizeProjectionIDs(ctx, tx, event)
-		if normalizeErr != nil {
-			return fmt.Errorf("normalize projection IDs: %w", normalizeErr)
-		}
-		event = normalized
 	}
 	projector := c.projector
 	if projector == nil {
@@ -555,21 +544,38 @@ func projectRecoveryOrderContext(ctx context.Context, tx *sqlx.Tx, event events.
 	if payload.SellerID == "" || payload.BuyerID == "" || payload.OrderID == "" {
 		return nil
 	}
-	resolver, err := persistence.NewProjectionIdentityResolver(tx)
+	identityPayload, err := json.Marshal(struct {
+		OrderID   string `json:"order_id"`
+		BuyerID   string `json:"buyer_id"`
+		SellerID  string `json:"seller_id"`
+		GigID     string `json:"gig_id"`
+		PackageID string `json:"package_id"`
+	}{payload.OrderID, payload.BuyerID, payload.SellerID, payload.GigID, payload.PackageID})
 	if err != nil {
-		return err
+		return fmt.Errorf("encode recovery order identities: %w", err)
 	}
-	orderID, err := resolver.EnsureCanonicalIdentity(ctx, "order", payload.OrderID)
+	normalized, err := normalizeProjectionIDs(ctx, tx, events.Envelope{
+		AggregateType: "orders",
+		AggregateID:   payload.OrderID,
+		Payload:       identityPayload,
+	})
 	if err != nil {
-		return err
+		return fmt.Errorf("resolve recovery order identities: %w", err)
 	}
-	buyerID, err := resolver.EnsureCanonicalIdentity(ctx, "user", payload.BuyerID)
-	if err != nil {
-		return err
+	if err := json.Unmarshal(normalized.Payload, &payload); err != nil {
+		return fmt.Errorf("decode normalized recovery order identities: %w", err)
 	}
-	sellerID, err := resolver.EnsureCanonicalIdentity(ctx, "user", payload.SellerID)
+	orderID, err := strconv.ParseInt(payload.OrderID, 10, 64)
 	if err != nil {
-		return err
+		return fmt.Errorf("parse normalized recovery order ID: %w", err)
+	}
+	buyerID, err := strconv.ParseInt(payload.BuyerID, 10, 64)
+	if err != nil {
+		return fmt.Errorf("parse normalized recovery buyer ID: %w", err)
+	}
+	sellerID, err := strconv.ParseInt(payload.SellerID, 10, 64)
+	if err != nil {
+		return fmt.Errorf("parse normalized recovery seller ID: %w", err)
 	}
 	if payload.Status == "" {
 		payload.Status = "open"
@@ -577,16 +583,16 @@ func projectRecoveryOrderContext(ctx context.Context, tx *sqlx.Tx, event events.
 	payload.Status = (OrderStatusMapper{}).ToMonolith(payload.Status)
 	var gigID, packageID *int64
 	if payload.GigID != "" {
-		value, resolveErr := resolver.EnsureCanonicalIdentity(ctx, "gig", payload.GigID)
-		if resolveErr != nil {
-			return resolveErr
+		value, parseErr := strconv.ParseInt(payload.GigID, 10, 64)
+		if parseErr != nil {
+			return fmt.Errorf("parse normalized recovery gig ID: %w", parseErr)
 		}
 		gigID = &value
 	}
 	if payload.PackageID != "" {
-		value, resolveErr := resolver.EnsureCanonicalIdentity(ctx, "package", payload.PackageID)
-		if resolveErr != nil {
-			return resolveErr
+		value, parseErr := strconv.ParseInt(payload.PackageID, 10, 64)
+		if parseErr != nil {
+			return fmt.Errorf("parse normalized recovery package ID: %w", parseErr)
 		}
 		packageID = &value
 	}

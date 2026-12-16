@@ -91,6 +91,18 @@ func NewPaymentService(db *sqlx.DB) PaymentService {
 	return &paymentService{db: db, ids: ids}
 }
 
+type paymentContextExecutor interface {
+	GetContext(context.Context, any, string, ...any) error
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func (s *paymentService) executor(ctx context.Context) paymentContextExecutor {
+	if state, ok := persistence.TransactionFromContext(ctx); ok {
+		return state.Tx
+	}
+	return s.db
+}
+
 func (s *paymentService) CreateCheckoutSession(ctx context.Context, cmd CreateCheckoutSessionCommand) (*CreateCheckoutSessionResult, error) {
 	if fakeStripeEnabled() {
 		return s.createFakeCheckoutSession(ctx, cmd)
@@ -427,7 +439,7 @@ func (s *paymentService) ensureStripeKey() error {
 
 func (s *paymentService) getCheckoutOrder(ctx context.Context, orderID string) (*checkoutOrderRow, error) {
 	var row checkoutOrderRow
-	if err := s.db.GetContext(ctx, &row, `
+	if err := s.executor(ctx).GetContext(ctx, &row, `
 		SELECT
 			o.order_id,
 			o.buyer_id,
@@ -452,7 +464,7 @@ func (s *paymentService) getCheckoutOrder(ctx context.Context, orderID string) (
 
 func (s *paymentService) getUserEmail(ctx context.Context, userID string) (string, error) {
 	var email string
-	if err := s.db.GetContext(ctx, &email, `SELECT email FROM users WHERE user_id = $1::BIGINT`, userID); err != nil {
+	if err := s.executor(ctx).GetContext(ctx, &email, `SELECT email FROM users WHERE user_id = $1::BIGINT`, userID); err != nil {
 		return "", err
 	}
 	return email, nil
@@ -460,7 +472,7 @@ func (s *paymentService) getUserEmail(ctx context.Context, userID string) (strin
 
 func (s *paymentService) getConnectAccountByUserID(ctx context.Context, userID string) (*connectAccountRow, error) {
 	var row connectAccountRow
-	if err := s.db.GetContext(ctx, &row, `
+	if err := s.executor(ctx).GetContext(ctx, &row, `
 		SELECT
 			user_id,
 			stripe_account_id,
@@ -479,7 +491,7 @@ func (s *paymentService) getConnectAccountByUserID(ctx context.Context, userID s
 }
 
 func (s *paymentService) upsertConnectAccount(ctx context.Context, row connectAccountRow) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.executor(ctx).ExecContext(ctx, `
 		INSERT INTO connect_accounts (
 			user_id, stripe_account_id, status, details_submitted, charges_enabled, payouts_enabled, disabled_reason, onboarding_url, created_at, updated_at
 		) VALUES ($1::BIGINT,$2,$3,$4,$5,$6,$7,$8,now(),$9)
@@ -498,7 +510,7 @@ func (s *paymentService) upsertConnectAccount(ctx context.Context, row connectAc
 
 func (s *paymentService) getPaymentIntentByOrderID(ctx context.Context, orderID string) (*paymentIntentRow, error) {
 	var row paymentIntentRow
-	if err := s.db.GetContext(ctx, &row, `
+	if err := s.executor(ctx).GetContext(ctx, &row, `
 		SELECT payment_intent_id, order_id, provider, provider_intent_id, checkout_url, amount_cents, currency, status, created_at, updated_at
 		FROM payment_intents
 		WHERE order_id = $1::BIGINT
@@ -509,7 +521,7 @@ func (s *paymentService) getPaymentIntentByOrderID(ctx context.Context, orderID 
 }
 
 func (s *paymentService) upsertPaymentIntent(ctx context.Context, row paymentIntentRow) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.executor(ctx).ExecContext(ctx, `
 		INSERT INTO payment_intents (
 			payment_intent_id, order_id, provider, provider_intent_id, checkout_url, amount_cents, currency, status, created_at, updated_at
 		) VALUES ($1::BIGINT,$2::BIGINT,$3,$4,$5,$6,$7,$8,$9,$10)
@@ -525,7 +537,7 @@ func (s *paymentService) upsertPaymentIntent(ctx context.Context, row paymentInt
 }
 
 func (s *paymentService) updatePaymentIntentByOrderID(ctx context.Context, orderID, providerIntentID, status string) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.executor(ctx).ExecContext(ctx, `
 		UPDATE payment_intents
 		SET provider_intent_id = COALESCE(NULLIF($2, ''), provider_intent_id),
 		    status = $3,
@@ -536,7 +548,7 @@ func (s *paymentService) updatePaymentIntentByOrderID(ctx context.Context, order
 }
 
 func (s *paymentService) updateOrderPaymentIntent(ctx context.Context, orderID, paymentIntentID string) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.executor(ctx).ExecContext(ctx, `
 		UPDATE orders
 		SET payment_intent_id = $2::BIGINT,
 		    status = 'payment_pending',
@@ -547,7 +559,7 @@ func (s *paymentService) updateOrderPaymentIntent(ctx context.Context, orderID, 
 }
 
 func (s *paymentService) updateOrderStatus(ctx context.Context, orderID, status string) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.executor(ctx).ExecContext(ctx, `
 		UPDATE orders
 		SET status = $2,
 		    updated_at = now()
@@ -557,7 +569,7 @@ func (s *paymentService) updateOrderStatus(ctx context.Context, orderID, status 
 }
 
 func (s *paymentService) createWebhookEvent(ctx context.Context, row webhookEventRow) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.executor(ctx).ExecContext(ctx, `
 		INSERT INTO payment_webhook_events (
 			event_id, provider, order_id, payment_intent_id, status, payload_json, created_at
 		) VALUES ($1,$2,CAST(NULLIF(CAST($3 AS TEXT),'') AS BIGINT),CAST(NULLIF(CAST($4 AS TEXT),'') AS BIGINT),$5,$6,$7)
@@ -580,7 +592,7 @@ type receiptOrderRow struct {
 
 func (s *paymentService) sendReceiptEmail(ctx context.Context, orderID string) error {
 	var row receiptOrderRow
-	if err := s.db.GetContext(ctx, &row, `
+	if err := s.executor(ctx).GetContext(ctx, &row, `
 		SELECT
 			o.order_id,
 			COALESCE(b.email, '') AS buyer_email,
@@ -619,7 +631,7 @@ func (s *paymentService) sendReceiptEmail(ctx context.Context, orderID string) e
 
 func (s *paymentService) webhookEventExists(ctx context.Context, eventID string) (bool, error) {
 	var exists bool
-	if err := s.db.GetContext(ctx, &exists, `SELECT EXISTS (SELECT 1 FROM payment_webhook_events WHERE event_id = $1)`, eventID); err != nil {
+	if err := s.executor(ctx).GetContext(ctx, &exists, `SELECT EXISTS (SELECT 1 FROM payment_webhook_events WHERE event_id = $1)`, eventID); err != nil {
 		return false, err
 	}
 	return exists, nil
